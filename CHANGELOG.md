@@ -5,6 +5,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-01
+
+### Fixed
+- **Formulas whose LaTeX contains `]>`, `-->` or `</style`** (for example `a[i]>b`) keep their source. DOMPurify dropped the `data-bre-latex` attribute for such values, so HTML round-trips turned them into paragraphs and BREW loaded them with empty LaTeX. `%`, `<` and `>` in `data-bre-latex` are now percent-encoded (`%25`, `%3C`, `%3E`); older values still read correctly.
+- **Undo after Enter, paste, Tab or a block command** now undoes only what you typed afterwards. In 0.6.1, typing straight after Enter undid together with the split.
+- **A formatting key that changes nothing** (for example Ctrl+B with no selection, or Shift+Tab on an unindented line) no longer adds an empty undo step or clears redo.
+- **Link scheme guessing:**
+  - `localhost`, `localhost:3000` and IPv4 addresses get `http://`.
+  - Hosts with non-ASCII letters, such as `münchen.de`, get `https://`.
+  - Bare filenames (`file.txt`, `README.md`) and other schemes (`tel:`, `sms:`) are left as typed, so `tel:` is rejected as before instead of becoming `https://tel:…`.
+- **HTML import:**
+  - List items, table cells or paragraphs that carry formula attributes keep their content.
+  - Text or blocks inside `.bre-columns` but outside a column are no longer dropped.
+  - `data-bre-video-src` must be `http(s)`.
+- **Tab in code blocks:**
+  - Tab is no longer swallowed when the selection extends outside the block.
+  - After pressing Escape in one code block, Tab indents again once you move to another code block.
+- **BRE Markdown shortcuts:**
+  - They only fire on real typing: not during IME composition, not on synthetic input events, and not on the editor's own plain-text paste.
+  - Numbered lists start only from `1. ` or `1) `, because the model has no start number.
+- **BREW** keeps its larger bottom padding (the click target below the last line); 0.6.1's new surface padding had overridden it.
+- **Code indent** leaves blank lines blank when indenting several lines.
+
+### Docs
+- `getJSON()` returns a shared, read-only object in every mode; copy it before modifying.
+
 ## [0.6.1] - 2026-12-01
 
 ### Added
