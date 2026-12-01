@@ -15,12 +15,13 @@
 
 import { loadKaTeX, getKaTeX, ensureKaTeXStyles } from '../utils/katex-lazy.js';
 import { generateId } from '../utils/id.js';
-import { escapeHTML, caretAtEdge } from '../utils/dom.js';
-import { sanitizeHTML, sanitizeURL } from '../utils/sanitize.js';
+import { escapeHTML, caretAtEdge, indentCode } from '../utils/dom.js';
+import { sanitizeHTML, sanitizeURL, normalizeLinkURL } from '../utils/sanitize.js';
 import { blockRegistry } from '../core/blockRegistry.js';
 import { createDialogs } from '../ui/dialog.js';
 import { cleanBlock } from '../utils/docHygiene.js';
 import { EventEmitter } from '../core/events.js';
+import { MOD_LABEL } from '../core/messages.js';
 import { htmlToBlocks } from '../utils/htmlToBlocks.js';
 import { markdownToBlocks } from '../utils/markdown.js';
 import { blockToHTML, isSimpleInlineHTML } from '../utils/blocksToHTML.js';
@@ -54,9 +55,9 @@ export const DEFAULT_MESSAGES = {
   blockType: 'Block type',
   paragraph: 'Paragraph',
   headingN: 'Heading {n}',
-  bold: 'Bold (⌘B)',
-  italic: 'Italic (⌘I)',
-  underline: 'Underline (⌘U)',
+  bold: `Bold (${MOD_LABEL}B)`,
+  italic: `Italic (${MOD_LABEL}I)`,
+  underline: `Underline (${MOD_LABEL}U)`,
   bulletedList: 'Bulleted list',
   numberedList: 'Numbered list',
   quote: 'Quote',
@@ -929,10 +930,10 @@ export function createBrewEditor(container, options = {}) {
       validate: (v) => {
         const bad = [];
         if (!v.text) bad.push('text');
-        if (!v.url || !sanitizeURL(v.url)) bad.push('url');
+        if (!v.url || !sanitizeURL(normalizeLinkURL(v.url))) bad.push('url');
         return bad;
       },
-      onSave: (v) => onSave({ text: v.text, url: sanitizeURL(v.url) }),
+      onSave: (v) => onSave({ text: v.text, url: sanitizeURL(normalizeLinkURL(v.url)) }),
       onRemove,
     });
   }
@@ -1483,7 +1484,20 @@ export function createBrewEditor(container, options = {}) {
     scheduleChange();
   }
 
+  let codeTabReleased = false; // Escape in a code block lets the next Tab move focus
   listen(surface, 'keydown', (e) => {
+    const codeEl = !readOnly && (e.key === 'Tab' || e.key === 'Escape') && e.target.closest
+      ? (() => { const s = window.getSelection(); const n = s && s.anchorNode; const el = n && (n.nodeType === 1 ? n : n.parentElement); return el && el.closest('pre[data-bre-type="code"] > code, pre[data-bre-type="code"]'); })()
+      : null;
+    if (codeEl && surface.contains(codeEl)) {
+      if (e.key === 'Escape') { codeTabReleased = true; return; }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && !codeTabReleased) {
+        e.preventDefault();
+        indentCode(codeEl, e.shiftKey);
+        return;
+      }
+    }
+    if (e.key !== 'Escape') codeTabReleased = false;
     // Arrow out of a table: ↓ from the last row / ↑ from the first row.
     const tcell = !readOnly && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && !e.shiftKey && !e.altKey
       && e.target.closest ? e.target.closest('[data-bre-table-row]') : null;
@@ -1649,8 +1663,63 @@ export function createBrewEditor(container, options = {}) {
       if (fig) fig.setAttribute('data-bre-caption', cap.textContent || '');
     }
     wrapBareText();
+    if (e.inputType === 'insertText') applyMarkdownShortcut();
     scheduleChange();
   });
+
+  /**
+   * Markdown typing shortcuts at the start of a paragraph: "# "…"###### ",
+   * "- "/"* "/"+ ", "1. ", "> ", "```" and "---". Only fires when the caret is
+   * right after the trigger, so text typed mid-line is never converted.
+   */
+  function applyMarkdownShortcut() {
+    const sel = window.getSelection();
+    if (!sel || !sel.isCollapsed || !sel.anchorNode || sel.anchorNode.nodeType !== 3) return;
+    const blockEl = getAnchorBlockEl();
+    if (!blockEl || blockEl.parentNode !== surface || blockEl.nodeName !== 'P') return;
+    const textNode = sel.anchorNode;
+    // The trigger must sit at the very start of the paragraph's first text node.
+    const first = document.createTreeWalker(blockEl, NodeFilter.SHOW_TEXT).nextNode();
+    if (first !== textNode) return;
+    const before = textNode.nodeValue.slice(0, sel.anchorOffset).replace(/\u00a0/g, ' ');
+    let type = null;
+    let m;
+    if (before === '```' && (blockEl.textContent || '') === '```') type = 'code';
+    else if (before === '---' && (blockEl.textContent || '') === '---') type = 'divider';
+    else if ((m = /^(#{1,6}|[-*+]|\d{1,9}[.)]|>) $/.exec(before))) {
+      const p = m[1];
+      type = p[0] === '#' ? 'heading-' + p.length : p === '>' ? 'quote' : /\d/.test(p[0]) ? 'numbered_list' : 'bulleted_list';
+    }
+    if (!type) return;
+    textNode.nodeValue = textNode.nodeValue.slice(sel.anchorOffset);
+    if (type === 'divider') {
+      blockEl.replaceChildren(document.createElement('br'));
+      const r = document.createRange();
+      r.setStart(blockEl, 0);
+      sel.removeAllRanges();
+      sel.addRange(r);
+      const hr = document.createElement('hr');
+      hr.setAttribute('data-bre-type', 'divider');
+      surface.insertBefore(hr, blockEl);
+    } else {
+      if (!textNode.nodeValue && textNode.parentNode) textNode.remove();
+      const r = document.createRange();
+      r.setStart(blockEl, 0);
+      sel.removeAllRanges();
+      sel.addRange(r);
+      setCurrentBlockType(type);
+      // setCurrentBlockType puts the caret at the end; the user was typing at the start.
+      const nb = getAnchorBlockEl();
+      if (nb) {
+        const target = nb.nodeName === 'PRE' ? (nb.firstChild || nb) : nb;
+        const r2 = document.createRange();
+        r2.setStart(target, 0);
+        sel.removeAllRanges();
+        sel.addRange(r2);
+      }
+    }
+    updateToolbarState();
+  }
 
   /**
    * Browsers type into a bare text node when the surface is empty. Wrap it in a
@@ -1735,9 +1804,17 @@ export function createBrewEditor(container, options = {}) {
 
   // ── Public API ──────────────────────────────────────────────────────────────
 
+  // Repeat getJSON() calls return the same object until a block or the doc
+  // metadata changes (unchanged units keep their block objects across rebuilds).
+  let _docCache = null; // { meta, src: Block[], doc }
   function getDoc() {
     buildModel();
-    return { ..._docMeta, blocks: _blocks.map(cloneBlock) };
+    const c = _docCache;
+    if (c && c.meta === _docMeta && c.updated === _docMeta.updated && c.src.length === _blocks.length
+      && c.src.every((b, i) => b === _blocks[i])) return c.doc;
+    const doc = { ..._docMeta, blocks: _blocks.map(cloneBlock) };
+    _docCache = { meta: _docMeta, updated: _docMeta.updated, src: _blocks, doc };
+    return doc;
   }
 
   /** Returns the document. Cheap on repeat calls: only changed units are re-read. */

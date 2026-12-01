@@ -498,7 +498,7 @@ Measured on this repo's production build (minified, gzip level 9; see `npm run s
 | `dist/bre.css` | 14.6 kB | 3.1 kB |
 | `dist/katex.css` (+ 20 woff2 fonts, ~296 kB total) | 21.1 kB | 3.3 kB |
 
-Sourcemaps (`*.map`) are published alongside every JS file. `npm run size` enforces limits (ESM 32 kB, UMD core 45 kB, KaTeX 80 kB).
+Sourcemaps (`*.map`) are published alongside every JS file. `npm run size` enforces limits (ESM 48 kB, UMD core 59 kB, KaTeX 80 kB).
 
 ---
 
@@ -556,6 +556,7 @@ Useful hooks: `.bre-block--{type}`, `[data-bre-selected]` (selected media/divide
 - No external requests by default (no CDN stylesheet, no web fonts). With ESM + `katex.css`, everything is served from your own origin. KaTeX fonts are `font-src` resources.
 - `katexCssUrl` and (UMD) `BRE_KATEX_URL` are opt-in; allow those origins in `style-src` / `script-src` if you use them.
 - The UMD core injects its CSS through a `<style>` element, so it needs `style-src 'unsafe-inline'` (or a nonce-based setup); prefer the ESM build with the extracted `bre.css` under a strict CSP.
+- Formulas: KaTeX positions glyphs with inline `style` attributes (scrubbed to a short allowlist of layout properties). Documents that contain formulas therefore need `style-src-attr 'unsafe-inline'` (or `style-src 'unsafe-inline'`) in every build, ESM included. Without it the editor still works, but formulas render misaligned.
 - Video embeds render sandboxed iframes limited to `embedAllowlist`; add those origins to `frame-src`.
 
 ---

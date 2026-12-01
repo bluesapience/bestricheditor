@@ -75,7 +75,7 @@ function renderMedia(alt, safeUrl, title) {
 
   const embedUrl = getEmbedUrl(safeUrl);
   if (embedUrl) {
-    return `<figure class="bre-video-block"><iframe class="bre-video-embed" src="${escapeHTML(embedUrl)}" sandbox="allow-scripts allow-same-origin allow-presentation" referrerpolicy="strict-origin-when-cross-origin" loading="lazy" allowfullscreen></iframe>${cap}</figure>`;
+    return `<figure class="bre-video-block" data-bre-video-src="${escapeHTML(safeUrl)}"><iframe class="bre-video-embed" src="${escapeHTML(embedUrl)}" sandbox="allow-scripts allow-same-origin allow-presentation" referrerpolicy="strict-origin-when-cross-origin" loading="lazy" allowfullscreen></iframe>${cap}</figure>`;
   }
 
   const kind = detectMediaKind(safeUrl);
@@ -195,12 +195,12 @@ function processInline(text, ctx = {}) {
           if (katex) {
             try {
               const rendered = katex.renderToString(tex, { displayMode: true, throwOnError: true, output: 'html' });
-              out += `<span class="bre-katex-block">${rendered}</span>`;
+              out += `<span class="bre-katex-block" data-bre-type="formula" data-bre-latex="${escapeHTML(tex)}">${rendered}</span>`;
             } catch {
-              out += `<code>${escapeHTML(tex)}</code>`;
+              out += `<code data-bre-type="formula" data-bre-latex="${escapeHTML(tex)}">${escapeHTML(tex)}</code>`;
             }
           } else {
-            out += `<code>${escapeHTML(tex)}</code>`;
+            out += `<code data-bre-type="formula" data-bre-latex="${escapeHTML(tex)}">${escapeHTML(tex)}</code>`;
           }
         }
         i = end + 2;
@@ -221,14 +221,15 @@ function processInline(text, ctx = {}) {
             continue;
           }
           const katex = getKaTeX();
+          const attrs = `data-bre-type="formula" data-bre-latex="${escapeHTML(tex)}" data-bre-display="false"`;
           if (katex) {
             try {
-              out += katex.renderToString(tex, { displayMode: false, throwOnError: true, output: 'html' });
+              out += `<span ${attrs}>${katex.renderToString(tex, { displayMode: false, throwOnError: true, output: 'html' })}</span>`;
             } catch {
-              out += `<code>${escapeHTML(tex)}</code>`;
+              out += `<code ${attrs}>${escapeHTML(tex)}</code>`;
             }
           } else {
-            out += `<code>${escapeHTML(tex)}</code>`;
+            out += `<code ${attrs}>${escapeHTML(tex)}</code>`;
           }
           i = end + 1;
           continue;
@@ -540,8 +541,12 @@ function parseMarkdownInner(text) {
         out.push(`<div class="bre-table-wrapper"><table class="bre-table">\n${thead}\n${tbody}\n</table></div>`);
         break;
       }
-      default:
-        out.push(`<p>${processInline(tok.text)}</p>`);
+      default: {
+        const html = processInline(tok.text);
+        // A standalone media line renders as one <figure>; <p><figure> is invalid
+        // and the parser would split it into empty <p></p> pairs.
+        out.push(/^<figure[\s>]/.test(html) && html.indexOf('<figure', 1) === -1 && html.endsWith('</figure>') ? html : `<p>${html}</p>`);
+      }
     }
   }
   return out.join('\n');

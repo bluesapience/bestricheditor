@@ -59,6 +59,34 @@ test('BRE: auto-virtualization bounds the DOM for large docs', () => {
   ed.destroy();
 });
 
+test('BRE: virtualized backward jump past the window keeps blocks rendered', async () => {
+  const scroller = document.createElement('div');
+  scroller.style.overflowY = 'auto';
+  document.body.appendChild(scroller);
+  let top = 0;
+  Object.defineProperty(scroller, 'scrollTop', { get: () => top, set: (v) => { top = v; }, configurable: true });
+  Object.defineProperty(scroller, 'clientHeight', { get: () => 600, configurable: true });
+  const host = document.createElement('div');
+  scroller.appendChild(host);
+  const ed = createEditor(host, { mode: 'BRE', virtualize: true });
+  ed.setJSON(doc(Array.from({ length: 1000 }, (_, i) => para('b' + i, 'x' + i))));
+  const jump = async (y) => { top = y; scroller.dispatchEvent(new window.Event('scroll')); await tick(40); };
+  const ids = () => [...host.querySelectorAll('.bre-block')].map((el) => el.getAttribute('data-bre-block-id'));
+  await jump(56 * 900); // forward to near the end
+  assert.ok(ids().includes('b900'), 'forward jump renders the target');
+  await jump(0); // backward past the whole window
+  const after = ids();
+  assert.ok(after.length > 0, 'blocks rendered after backward jump');
+  assert.ok(after.includes('b0'), 'first block rendered');
+  // Order is preserved and spacers bracket the blocks.
+  const nums = after.map((id) => +id.slice(1));
+  assert.deepEqual(nums, [...nums].sort((a, b) => a - b));
+  await jump(56 * 500); // middle, then backward again
+  await jump(56 * 100);
+  assert.ok(ids().includes('b100'));
+  ed.destroy();
+});
+
 test('BRE: virtualize:false renders everything', () => {
   const host = mount();
   const ed = createEditor(host, { mode: 'BRE', virtualize: false });
@@ -306,6 +334,63 @@ test('BRE: slash menu opens on "/" and is a listbox', () => {
   assert.ok(menu.querySelectorAll('[role="option"]').length === 3);
   fire(field, 'keydown', { key: 'Escape' });
   assert.equal(menu.hidden, true);
+  ed.destroy();
+});
+
+test('BRE: /table focuses the first cell and inserts empty cells (placeholders, no literal text)', async () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BRE' });
+  const field = host.querySelector('[data-bre-field]');
+  field.focus();
+  field.textContent = '/';
+  fire(field, 'input');
+  field.textContent = '/table';
+  fire(field, 'input');
+  fire(field, 'keydown', { key: 'Enter' });
+  await tick(5);
+  const b = ed.getJSON().blocks[0];
+  assert.equal(b.type, 'table');
+  assert.deepEqual(b.data.rows, [['', ''], ['', '']]);
+  const first = host.querySelector('.bre-table-cell');
+  assert.equal(document.activeElement, first, 'first cell has focus');
+  assert.ok(first.getAttribute('data-bre-placeholder'));
+  ed.destroy();
+});
+
+test('BRE undo: formatting is its own step; typing pauses split undo steps', async () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BRE' });
+  ed.setJSON(doc([para('p', '')]));
+  const field = () => host.querySelector('[data-bre-field]');
+  const type = (html) => { field().innerHTML = html; fire(field(), 'input'); };
+  const key = (k, extra = {}) => fire(field(), 'keydown', { key: k, ctrlKey: true, ...extra });
+  const html = () => ed.getJSON().blocks[0].data.html;
+
+  type('hello'); type('hello world');
+  await tick(1100); // pause → next keystroke starts a new undo step
+  type('hello world again');
+  key('z');
+  assert.equal(html(), 'hello world', 'undo removes only the last burst');
+  key('z');
+  assert.equal(html(), '', 'second undo removes the first burst');
+  key('y'); key('y');
+  assert.equal(html(), 'hello world again');
+
+  // Ctrl+B right after typing (no pause): undo removes the bold only.
+  const realExec = document.execCommand;
+  document.execCommand = (cmd) => {
+    if (cmd === 'bold') { field().innerHTML = '<b>hello world again</b>'; fire(field(), 'input'); return true; }
+    return false;
+  };
+  try {
+    type('hello world again!');
+    key('b');
+    assert.equal(html(), '<b>hello world again</b>');
+    key('z');
+    assert.equal(html(), 'hello world again!', 'undo reverts the bold, keeps the text');
+  } finally {
+    document.execCommand = realExec;
+  }
   ed.destroy();
 });
 
@@ -1135,5 +1220,94 @@ test('BRE upload: a column drop can be undone', async () => {
   assert.equal(ed.getJSON().blocks[0].data.columns[0].length, 2);
   fire(host.querySelector('[data-bre-field]'), 'keydown', { key: 'z', ctrlKey: true });
   assert.equal(ed.getJSON().blocks[0].data.columns[0].length, 1);
+  ed.destroy();
+});
+
+test('P2: scheme-less links get https://, emails get mailto:, unsafe still rejected', async () => {
+  const { normalizeLinkURL, sanitizeURL } = await import('../src/utils/sanitize.js');
+  assert.equal(normalizeLinkURL('example.com/path'), 'https://example.com/path');
+  assert.equal(normalizeLinkURL('www.example.com'), 'https://www.example.com');
+  assert.equal(normalizeLinkURL('localhost:3000/x'), 'https://localhost:3000/x');
+  assert.equal(normalizeLinkURL('me@example.com'), 'mailto:me@example.com');
+  assert.equal(normalizeLinkURL('https://a.b/c'), 'https://a.b/c');
+  assert.equal(normalizeLinkURL('/docs'), '/docs');
+  assert.equal(normalizeLinkURL('#top'), '#top');
+  assert.equal(sanitizeURL(normalizeLinkURL('javascript:alert(1)')), '');
+});
+
+test('P2: shortcut labels follow the platform', async () => {
+  const { MOD_LABEL, DEFAULT_MESSAGES } = await import('../src/core/messages.js');
+  assert.ok(MOD_LABEL === '⌘' || MOD_LABEL === 'Ctrl+');
+  assert.equal(DEFAULT_MESSAGES.link, `Link (${MOD_LABEL}K)`);
+  assert.doesNotMatch(DEFAULT_MESSAGES.link, /Cmd/);
+});
+
+test('P2: BRE setJSON gives duplicate block ids (top level and in columns) fresh ids', () => {
+  const ed = createEditor(mount(), { mode: 'BRE' });
+  ed.setJSON(doc([
+    para('x', 'one'), para('x', 'two'),
+    { id: 'c', type: 'columns', data: { columns: [[para('x', 'three')], [para('y', 'four')]] } },
+  ]));
+  const b = ed.getJSON().blocks;
+  const ids = [b[0].id, b[1].id, b[2].id, ...b[2].data.columns.flat().map((x) => x.id)];
+  assert.equal(new Set(ids).size, ids.length, 'all ids unique: ' + ids);
+  assert.equal(b[0].id, 'x', 'first occurrence keeps its id');
+  ed.destroy();
+});
+
+test('P2: Tab indents code in BRE (Shift+Tab outdents, Escape releases Tab)', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BRE' });
+  ed.setJSON(doc([{ id: 'c', type: 'code', data: { code: 'a\nb', language: '' } }]));
+  const field = host.querySelector('[data-bre-field="code"]');
+  field.focus();
+  const caret = (node, off) => { const r = document.createRange(); r.setStart(node, off); r.collapse(true); const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); };
+  caret(field.firstChild, 2); // start of line "b"
+  const t1 = fire(field, 'keydown', { key: 'Tab' });
+  assert.ok(t1.defaultPrevented);
+  assert.equal(ed.getJSON().blocks[0].data.code, 'a\n  b');
+  caret(field.firstChild, 4);
+  fire(field, 'keydown', { key: 'Tab', shiftKey: true });
+  assert.equal(ed.getJSON().blocks[0].data.code, 'a\nb');
+  fire(field, 'keydown', { key: 'Escape' });
+  const t2 = fire(field, 'keydown', { key: 'Tab' });
+  assert.equal(t2.defaultPrevented, false, 'Tab after Escape moves focus');
+  ed.destroy();
+});
+
+test('BRE: Markdown typing shortcuts convert paragraphs; undo restores the literal text', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BRE' });
+  const cases = [
+    ['# ', 'heading', (b) => b.data.level === 1],
+    ['### ', 'heading', (b) => b.data.level === 3],
+    ['- ', 'bulleted_list'],
+    ['* ', 'bulleted_list'],
+    ['1. ', 'numbered_list'],
+    ['> ', 'quote'],
+    ['```', 'code'],
+    ['---', 'divider'],
+  ];
+  for (const [typed, type, check] of cases) {
+    ed.setJSON(doc([para('p', '')]));
+    const f = host.querySelector('[data-bre-field]');
+    f.focus();
+    f.textContent = typed.replace(/ $/, ' ');
+    const r = document.createRange(); r.setStart(f.firstChild, typed.length); r.collapse(true);
+    const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+    fire(f, 'input', { inputType: 'insertText', data: typed.slice(-1) });
+    const b = ed.getJSON().blocks[0];
+    assert.equal(b.type, type, typed);
+    if (check) assert.ok(check(b), typed);
+    if (type === 'divider') assert.equal(ed.getJSON().blocks[1].type, 'paragraph');
+    fire(host.querySelector('[data-bre-field]') || host, 'keydown', { key: 'z', ctrlKey: true });
+    assert.equal(ed.getJSON().blocks[0].type, 'paragraph', 'undo: ' + typed);
+  }
+  // Pasted text and mid-text prefixes don't convert.
+  ed.setJSON(doc([para('p', '')]));
+  const f = host.querySelector('[data-bre-field]');
+  f.textContent = '# pasted';
+  fire(f, 'input', { inputType: 'insertFromPaste' });
+  assert.equal(ed.getJSON().blocks[0].type, 'paragraph');
   ed.destroy();
 });

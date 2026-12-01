@@ -1393,3 +1393,92 @@ test('BREW: adding a link from the toolbar opens the same full-width dialog unde
   assert.equal(dlg.querySelector('input').value, 'this', 'selected text prefilled');
   ed.destroy();
 });
+
+test('setHTML(getHTML()) keeps formulas, embedded video and columns in every mode', async () => {
+  const { loadKaTeX } = await import('../src/utils/katex-lazy.js');
+  await loadKaTeX();
+  const src = doc([
+    { id: 'f1', type: 'formula', data: { latex: 'E=mc^2', displayMode: true } },
+    { id: 'f2', type: 'formula', data: { latex: 'a<b', displayMode: false } },
+    { id: 'v', type: 'video', data: { src: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', caption: 'clip' } },
+    { id: 'c', type: 'columns', data: { columns: [
+      [{ id: 'l', type: 'paragraph', data: { html: 'LEFT' } }],
+      [{ id: 'r', type: 'paragraph', data: { html: 'RIGHT <span data-bre-type="formula" data-bre-latex="x">$x$</span>' } }],
+    ] } },
+    { id: 'img', type: 'image', data: { src: 'https://example.com/a.png', alt: 'a', caption: '' } },
+  ]);
+  for (const mode of ['BRE', 'BREW', 'BREM']) {
+    const a = createEditor(mount(), { mode });
+    a.setJSON(src);
+    const html = a.getHTML();
+    assert.doesNotMatch(html, /<p>\s*<\/p>/, `${mode}: no empty <p> pairs`);
+    const b = createEditor(mount(), { mode: 'BRE' });
+    b.setHTML(html);
+    const blocks = b.getJSON().blocks;
+    const types = blocks.map((x) => x.type);
+    const f = blocks.filter((x) => x.type === 'formula');
+    assert.deepEqual(f.map((x) => [x.data.latex, x.data.displayMode]), [['E=mc^2', true], ['a<b', false]], `${mode}: formulas`);
+    const v = blocks.find((x) => x.type === 'video');
+    assert.ok(v, `${mode}: video kept (${types})`);
+    assert.match(v.data.src, /dQw4w9WgXcQ/);
+    if (mode === 'BRE') { // BREW and BREM flatten columns on load, by design
+      const c = blocks.find((x) => x.type === 'columns');
+      assert.ok(c, `${mode}: columns kept (${types})`);
+      assert.equal(c.data.columns.length, 2);
+      assert.equal(c.data.columns[0][0].data.html, 'LEFT');
+      assert.match(c.data.columns[1][0].data.html, /data-bre-latex="x"/);
+    }
+    assert.ok(types.includes('image'), `${mode}: image kept`);
+    a.destroy(); b.destroy();
+  }
+});
+
+test('setHTML: hostile data-bre-video-src and formula attributes are neutralised', () => {
+  const b = createEditor(mount(), { mode: 'BRE' });
+  b.setHTML('<figure data-bre-video-src="javascript:alert(1)"></figure><div data-bre-type="formula" data-bre-latex="x" onclick="alert(1)" style="color:red"><img src=x onerror=alert(1)></div>');
+  const blocks = b.getJSON().blocks;
+  assert.ok(!blocks.some((x) => x.type === 'video'));
+  assert.deepEqual(blocks.map((x) => x.type), ['formula']);
+  assert.doesNotMatch(b.getHTML(), /onclick|onerror|javascript:/);
+  b.destroy();
+});
+
+test('getJSON(): repeat calls return the same object in BREW and BREM until something changes', () => {
+  for (const mode of ['BREW', 'BREM']) {
+    const ed = createEditor(mount(), { mode });
+    ed.setJSON(FIXTURE);
+    const a = ed.getJSON();
+    assert.equal(ed.getJSON(), a, `${mode}: same object`);
+    if (mode === 'BREM') {
+      const blocks = ed.getJSON({ as: 'blocks' });
+      assert.notEqual(blocks, a);
+      assert.equal(ed.getJSON().blocks[0].type, 'markdown', 'as:blocks does not mutate the cached doc');
+    }
+    ed.setHTML('<p>changed</p>');
+    assert.notEqual(ed.getJSON(), a, `${mode}: new object after a change`);
+    ed.destroy();
+  }
+});
+
+test('BREW: Markdown typing shortcuts', () => {
+  const cases = [['# ', 'heading'], ['## ', 'heading'], ['- ', 'bulleted_list'], ['1. ', 'numbered_list'], ['> ', 'quote'], ['```', 'code'], ['---', 'divider']];
+  for (const [typed, type] of cases) {
+    const host = mount();
+    const ed = createEditor(host, { mode: 'BREW' });
+    ed.setJSON(doc([{ id: 'p', type: 'paragraph', data: { html: '' } }]));
+    const surface = host.querySelector('.bre-brew-surface');
+    surface.focus();
+    const p = surface.querySelector('p');
+    p.replaceChildren(document.createTextNode(typed.replace(/ $/, ' ')));
+    const r = document.createRange(); r.setStart(p.firstChild, typed.length); r.collapse(true);
+    const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+    const ev = new window.Event('input', { bubbles: true });
+    ev.inputType = 'insertText';
+    p.dispatchEvent(ev);
+    const blocks = ed.getJSON().blocks;
+    assert.equal(blocks[0].type, type, typed);
+    if (type === 'heading') assert.equal(blocks[0].data.level, typed.trim().length);
+    assert.doesNotMatch(JSON.stringify(blocks[0].data), /#|```|---|&gt;/, 'trigger text removed: ' + typed);
+    ed.destroy();
+  }
+});

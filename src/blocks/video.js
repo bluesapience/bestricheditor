@@ -107,7 +107,7 @@ const videoPlugin = {
         ? `<iframe src="${escapeHTML(embedUrl)}" sandbox="allow-scripts allow-same-origin allow-presentation" referrerpolicy="strict-origin-when-cross-origin" loading="lazy" allowfullscreen></iframe>`
         : `<video controls src="${escapeHTML(src)}"></video>`;
       return [
-        '<figure>',
+        `<figure data-bre-video-src="${escapeHTML(src)}">`,
         mediaEl,
         caption ? `<figcaption>${caption}</figcaption>` : '',
         '</figure>',

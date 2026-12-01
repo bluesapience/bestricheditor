@@ -21,8 +21,10 @@ import {
   isCursorAtEnd,
   caretAtEdge,
   setCursorOffset,
+  indentCode,
+  getCursorOffset,
 } from '../utils/dom.js';
-import { sanitizeHTML, sanitizeURL } from '../utils/sanitize.js';
+import { sanitizeHTML, sanitizeURL, normalizeLinkURL } from '../utils/sanitize.js';
 import { imageFiles, pastedImages, splitFirst, uploadOne, pickImageFiles, trackFileDrag } from '../utils/imageUpload.js';
 import { setKaTeXCssUrl, ensureKaTeXStyles, getKaTeX, loadKaTeX } from '../utils/katex-lazy.js';
 import { cleanPastedHTML } from '../utils/pasteClean.js';
@@ -78,7 +80,7 @@ function buildSlashItems(m) {
     { type: 'columns', label: s.columns3[0], icon: '⫶', description: s.columns3[1], keywords: ['layout', 'grid'], colCount: 3 },
     { type: 'columns', label: s.columns4[0], icon: '⊞', description: s.columns4[1], keywords: ['layout', 'grid'], colCount: 4 },
     { type: 'formula', label: s.formula[0], icon: '∑', description: s.formula[1], keywords: ['math', 'latex', 'katex', 'equation'] },
-    { type: 'table', label: s.table[0], icon: '⊞', description: s.table[1], keywords: ['grid', 'rows'], defaultData: { rows: [[m.tableHeader + ' 1', m.tableHeader + ' 2'], ['', '']] } },
+    { type: 'table', label: s.table[0], icon: '⊞', description: s.table[1], keywords: ['grid', 'rows'], defaultData: { rows: [['', ''], ['', '']] } },
     { type: 'image', label: s.image[0], icon: 'IMG', description: s.image[1], keywords: ['picture', 'photo', 'upload'] },
     { type: 'audio', label: s.audio[0], icon: '♪', description: s.audio[1], keywords: ['sound', 'music'] },
     { type: 'video', label: s.video[0], icon: '▶', description: s.video[1], keywords: ['youtube', 'vimeo', 'movie'] },
@@ -220,7 +222,10 @@ export function createEditor(container, options = {}) {
       notifyChange();
     },
   });
-  const inlineToolbar = createInlineToolbar(root, { handleLinkInsert, messages, isReadOnly: () => readOnly });
+  const inlineToolbar = createInlineToolbar(root, {
+    handleLinkInsert, messages, isReadOnly: () => readOnly,
+    beforeFormat: undoCheckpoint, afterFormat: endTypingBurst,
+  });
 
   ensurePastePipeline();
 
@@ -282,14 +287,33 @@ export function createEditor(container, options = {}) {
     if (emitter.has('change')) fireChange();
   }
 
-  // Undo snapshot: once per typing burst (1.5 s of inactivity resets the guard).
+  // Undo snapshot: one per typing burst. A burst ends after TYPING_PAUSE ms
+  // without input (the timer restarts on every keystroke), or once it has run
+  // for TYPING_MAX_BURST ms so long stretches of typing still get checkpoints.
+  const TYPING_PAUSE = 1000;
+  const TYPING_MAX_BURST = 5000;
   let snapshotPending = false;
   let snapshotTimer = null;
+  let codeTabReleased = false; // Escape in a code field lets the next Tab move focus
+  let burstStart = 0;
+  function endTypingBurst() {
+    snapshotPending = false;
+    if (snapshotTimer) { clearTimeout(snapshotTimer); snapshotTimer = null; }
+  }
   function scheduleUndoSnapshot() {
-    if (snapshotPending) return;
-    snapshotPending = true;
+    const now = Date.now();
+    if (!snapshotPending || now - burstStart > TYPING_MAX_BURST) {
+      snapshotPending = true;
+      burstStart = now;
+      state.saveUndoSnapshot();
+    }
+    if (snapshotTimer) clearTimeout(snapshotTimer);
+    snapshotTimer = setTimeout(endTypingBurst, TYPING_PAUSE);
+  }
+  /** Formatting commands are their own undo step: close the typing burst and snapshot. */
+  function undoCheckpoint() {
+    endTypingBurst();
     state.saveUndoSnapshot();
-    snapshotTimer = setTimeout(() => { snapshotPending = false; snapshotTimer = null; }, 1500);
   }
 
   // ── Placeholder (editor-empty) ─────────────────────────────────────────────
@@ -811,6 +835,11 @@ export function createEditor(container, options = {}) {
 
     if (placeholderEl || isEmptyDoc()) updatePlaceholder();
 
+    if (fieldName === 'html' && block.type === 'paragraph' && applyMarkdownShortcut(e, fieldEl, blockId)) {
+      notifyChange();
+      return;
+    }
+
     // Slash menu
     if (fieldName === 'html' || fieldName === 'text') {
       if (textContent === '/') {
@@ -878,6 +907,7 @@ export function createEditor(container, options = {}) {
       if (readOnly) return;
       const isRedo = e.key === 'y' || e.shiftKey;
       e.preventDefault();
+      endTypingBurst();
       const before = state.getBlocks();
       if (isRedo ? state.redo() : state.undo()) {
         diffRender(before, state.getBlocks());
@@ -1010,6 +1040,16 @@ export function createEditor(container, options = {}) {
 
     if (e.isComposing || e.keyCode === 229) return; // IME in progress
 
+    // Tab indents code. Escape first releases it, so keyboard users can still Tab out.
+    if (e.key === 'Escape' && fieldEl.getAttribute('data-bre-field') === 'code') { codeTabReleased = true; return; }
+    if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey && fieldEl.getAttribute('data-bre-field') === 'code' && !codeTabReleased) {
+      e.preventDefault();
+      state.saveUndoSnapshot();
+      indentCode(fieldEl, e.shiftKey);
+      return;
+    }
+    codeTabReleased = false;
+
     if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
       e.preventDefault();
       state.saveUndoSnapshot();
@@ -1037,6 +1077,60 @@ export function createEditor(container, options = {}) {
     if (e.key === 'ArrowDown' && !e.altKey && !e.shiftKey) {
       if (isCursorAtEnd(fieldEl)) { e.preventDefault(); navigateNext(block, context); }
     }
+  }
+
+  // ── Markdown typing shortcuts ──────────────────────────────────────────────
+  // "# " … "###### ", "- " / "* " / "+ ", "1. ", "> " at the start of a paragraph
+  // turn it into that block; "```" makes a code block and "---" a divider.
+  // Only on typing (not paste), and only when the caret sits right after the
+  // trigger. Undo restores the literal text.
+  const MD_PREFIX = /^(#{1,6}|[-*+]|\d{1,9}[.)]|&gt;)(?: |&nbsp;|\u00a0)/;
+  function applyMarkdownShortcut(e, fieldEl, blockId) {
+    if (e.inputType && e.inputType !== 'insertText') return false;
+    const text = fieldEl.textContent.replace(/\u00a0/g, ' ');
+    const caret = getCursorOffset(fieldEl);
+    let next = null;
+    let after = null; // extra block inserted after (divider)
+    if (text === '```' && caret === 3) {
+      next = { type: 'code', data: { code: '', language: '' } };
+    } else if (text === '---' && caret === 3) {
+      next = { type: 'divider', data: {} };
+      after = makeBlock('paragraph', { html: '' });
+    } else {
+      const m = MD_PREFIX.exec(fieldEl.innerHTML);
+      const tm = /^(#{1,6}|[-*+]|\d{1,9}[.)]|>) /.exec(text);
+      if (!m || !tm || caret !== tm[0].length) return false;
+      const rest = fieldEl.innerHTML.slice(m[0].length);
+      const p = tm[1];
+      if (p[0] === '#') next = { type: 'heading', data: { level: p.length, html: rest } };
+      else if (p === '>') next = { type: 'quote', data: { html: rest } };
+      else if (/\d/.test(p[0])) next = { type: 'numbered_list', data: { html: rest } };
+      else next = { type: 'bulleted_list', data: { html: rest } };
+    }
+    if (!blockRegistry.has(next.type)) return false;
+    const { block: cur, context } = state.findBlockAnywhere(blockId);
+    if (!cur) return false;
+    undoCheckpoint();
+    const nb = { ...cur, type: next.type, data: next.data };
+    replaceAnywhere(blockId, nb);
+    if (after) {
+      if (context === null) {
+        state.addBlock(after, blockId);
+        renderer.insertBlock(after, blockId);
+      } else {
+        const { columnsBlockId, colIndex, indexInCol } = context;
+        const col = state.getBlock(columnsBlockId).data.columns[colIndex].slice();
+        col.splice(indexInCol + 1, 0, after);
+        state.updateColumnBlock(columnsBlockId, colIndex, col);
+        renderer.updateBlock(state.getBlock(columnsBlockId));
+      }
+      focusBlock(after.id, 0);
+    } else {
+      focusBlock(nb.id, 0);
+    }
+    endTypingBurst();
+    updatePlaceholder();
+    return true;
   }
 
   // ── Enter ──────────────────────────────────────────────────────────────────
@@ -1293,7 +1387,7 @@ export function createEditor(container, options = {}) {
     const saved = sel && sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
     const url = await ask(messages.promptUrl, '', { savedRange: saved, validate: urlValidator(false) });
     if (!url) return;
-    const safe = sanitizeURL(url);
+    const safe = sanitizeURL(normalizeLinkURL(url));
     if (!safe) { reportInvalidUrl(); return; }
     fieldEl.focus();
     if (saved) {
@@ -1301,6 +1395,7 @@ export function createEditor(container, options = {}) {
       s.removeAllRanges();
       s.addRange(saved);
     }
+    undoCheckpoint();
     document.execCommand('createLink', false, safe);
     const s2 = window.getSelection();
     if (s2 && s2.rangeCount > 0) {
@@ -1312,6 +1407,7 @@ export function createEditor(container, options = {}) {
         a.setAttribute('target', '_blank');
       }
     }
+    endTypingBurst(); // typing after the link is a separate undo step
   }
 
   // ── Paste ──────────────────────────────────────────────────────────────────
@@ -1600,7 +1696,8 @@ export function createEditor(container, options = {}) {
   function focusBlock(blockId, offset) {
     const el = renderer.getBlockEl(blockId);
     if (!el) return;
-    const field = el.querySelector('[data-bre-field]');
+    // Blocks without a text field (tables) take focus in their first editable cell.
+    const field = el.querySelector('[data-bre-field]') || el.querySelector('[contenteditable="true"]');
     if (!field) return;
     field.focus();
     if (typeof offset === 'number') setCursorOffset(field, offset);
@@ -1670,7 +1767,7 @@ export function createEditor(container, options = {}) {
    * markdown blocks → real blocks, missing ids/data filled, tables and columns
    * coerced to their expected shapes. One bad block never blocks the load.
    */
-  function normalizeBlocks(list, out) {
+  function normalizeBlocks(list, out, seen = new Set()) {
     for (const b of list) {
       if (!b || typeof b !== 'object') continue;
       if (b.type === 'markdown') {
@@ -1687,9 +1784,12 @@ export function createEditor(container, options = {}) {
       let nb = b;
       if (!nb.data || typeof nb.data !== 'object') nb = { ...nb, data: {} };
       nb = cleanBlock(nb); // safe id charset; media src must pass the URL policy
+      // Ids key the DOM map, focus and undo: a repeated (or missing) id gets a fresh one.
+      if (!nb.id || seen.has(nb.id)) nb = { ...nb, id: generateId() };
+      seen.add(nb.id);
       if (nb.type === 'columns') {
         const raw = Array.isArray(nb.data.columns) ? nb.data.columns : Array.isArray(nb.data.children) ? nb.data.children : [[], []];
-        let cols = raw.map((c) => { const o = []; normalizeBlocks(Array.isArray(c) ? c : [], o); if (!o.length) o.push(makeBlock('paragraph', { html: '' })); return o; });
+        let cols = raw.map((c) => { const o = []; normalizeBlocks(Array.isArray(c) ? c : [], o, seen); if (!o.length) o.push(makeBlock('paragraph', { html: '' })); return o; });
         while (cols.length < 2) cols.push([makeBlock('paragraph', { html: '' })]);
         if (cols.length > 4) cols = cols.slice(0, 4);
         nb = { ...nb, data: { columns: cols } };
@@ -1708,7 +1808,7 @@ export function createEditor(container, options = {}) {
   function normalizeDoc(input) {
     const doc = migrateDocument(input);
     const out = [];
-    normalizeBlocks(doc.blocks, out);
+    normalizeBlocks(doc.blocks, out, new Set());
     if (out.length === 0) out.push(makeBlock('paragraph', { html: '' }));
     return { ...doc, blocks: out };
   }

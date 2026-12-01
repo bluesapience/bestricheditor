@@ -185,7 +185,9 @@ export function createVirtualRenderer(container, state, ctx) {
   function reconcile(newStart, newEnd) {
     if (newStart === visibleStart && newEnd === visibleEnd) return;
 
-    // Capture the first currently-visible element BEFORE any removals
+    // Capture the first currently-visible element BEFORE any removals. On a
+    // backward jump past the whole window it gets removed below, so the insert
+    // falls back to the bottom spacer when it is no longer attached.
     const firstCurrentEl = visibleStart <= visibleEnd && blocks[visibleStart]
       ? blockMap.get(blocks[visibleStart].id)
       : null;
@@ -213,7 +215,8 @@ export function createVirtualRenderer(container, state, ctx) {
         frag.appendChild(el);
         if (blocks[i].type === 'columns') registerSubBlocks(blocks[i]);
       }
-      container.insertBefore(frag, firstCurrentEl || bottomSpacer);
+      const anchor = firstCurrentEl && firstCurrentEl.parentNode === container ? firstCurrentEl : bottomSpacer;
+      container.insertBefore(frag, anchor);
     }
 
     // Add new blocks entering from the bottom — batch in a fragment

@@ -32,10 +32,69 @@ export function htmlToBlocks(html) {
 
   // Same policy as everywhere else (no style/id/name/data: URIs/form controls).
   const frag = sanitizeToFragment(html);
+  normalizeFormulas(frag);
 
   const blocks = [];
   walkChildren(frag, blocks);
   return blocks;
+}
+
+const FORMULA_SEL = '[data-bre-type="formula"]';
+
+/**
+ * Exported formulas carry their source in data-bre-latex. Replace the rendered
+ * KaTeX markup with the source so inline formulas are stored as `$latex$` spans
+ * (the block model's form) and standalone ones can become formula blocks.
+ */
+function normalizeFormulas(root) {
+  for (const el of root.querySelectorAll(FORMULA_SEL)) {
+    const latex = el.getAttribute('data-bre-latex');
+    if (latex == null) { el.removeAttribute('data-bre-type'); continue; }
+    if (el.tagName !== 'SPAN' && el.tagName !== 'DIV') {
+      const span = document.createElement('span');
+      span.setAttribute('data-bre-type', 'formula');
+      span.setAttribute('data-bre-latex', latex);
+      if (el.getAttribute('data-bre-display') === 'false') span.setAttribute('data-bre-display', 'false');
+      el.replaceWith(span);
+      span.textContent = `$${latex}$`;
+    } else {
+      for (const a of Array.from(el.attributes)) {
+        if (a.name !== 'data-bre-type' && a.name !== 'data-bre-latex' && a.name !== 'data-bre-display') el.removeAttribute(a.name);
+      }
+      el.textContent = `$${latex}$`;
+    }
+  }
+}
+
+function formulaBlock(el) {
+  return makeBlock('formula', {
+    latex: el.getAttribute('data-bre-latex') || '',
+    displayMode: el.getAttribute('data-bre-display') !== 'false',
+  });
+}
+
+/** The single formula element that is an element's only content, if any. */
+function soleFormula(el) {
+  let found = null;
+  for (const c of el.childNodes) {
+    if (c.nodeType === Node.TEXT_NODE) { if (c.nodeValue.trim()) return null; continue; }
+    if (c.nodeType !== Node.ELEMENT_NODE) continue;
+    if (found || !c.matches(FORMULA_SEL)) return null;
+    found = c;
+  }
+  return found;
+}
+
+/** `.bre-columns` → a columns block (2–4 columns), or null when it doesn't fit. */
+function columnsBlock(el) {
+  const cols = Array.from(el.children).filter((c) => c.classList.contains('bre-column'));
+  if (cols.length < 2 || cols.length > 4) return null;
+  const columns = cols.map((c) => {
+    const sub = [];
+    walkChildren(c, sub, true);
+    return sub.length ? sub : [makeBlock('paragraph', { html: '' })];
+  });
+  return makeBlock('columns', { columns });
 }
 
 function hasBlockChild(el) {
@@ -49,7 +108,7 @@ function runToHTML(nodes) {
   return { html: tmp.innerHTML, text: tmp.textContent };
 }
 
-function walkChildren(parent, blocks) {
+function walkChildren(parent, blocks, inColumns = false) {
   let run = [];
 
   const flush = () => {
@@ -83,10 +142,22 @@ function walkChildren(parent, blocks) {
       continue;
     }
 
+    if (tag === 'DIV' && node.matches(FORMULA_SEL)) {
+      flush();
+      blocks.push(formulaBlock(node));
+      continue;
+    }
+
+    // Columns don't nest: an inner .bre-columns is unwrapped like any div.
+    if (tag === 'DIV' && !inColumns && node.classList.contains('bre-columns')) {
+      const cb = columnsBlock(node);
+      if (cb) { flush(); blocks.push(cb); continue; }
+    }
+
     if (CONTAINER_TAGS.has(tag)) {
       if (hasBlockChild(node)) {
         flush();
-        walkChildren(node, blocks); // unwrap Google-Docs-style wrappers
+        walkChildren(node, blocks, inColumns); // unwrap Google-Docs-style wrappers
       } else if (INLINE_TAGS.has(tag)) {
         run.push(node);
       } else if (node.textContent.trim()) {
@@ -154,7 +225,10 @@ function listToBlocks(listEl, type, blocks) {
 function processBlockNode(node, tag, blocks) {
   switch (tag) {
     case 'P': {
-      if (node.textContent.trim()) {
+      const f = soleFormula(node);
+      if (f) {
+        blocks.push(formulaBlock(f));
+      } else if (node.textContent.trim()) {
         blocks.push(makeBlock('paragraph', { html: node.innerHTML.trim() }));
       }
       break;
@@ -254,6 +328,11 @@ function processBlockNode(node, tag, blocks) {
         if (src) blocks.push(makeBlock('audio', { src, caption }));
       } else if (video) {
         const src = sanitizeURL(video.getAttribute('src') || '');
+        if (src) blocks.push(makeBlock('video', { src, caption }));
+      } else if (node.hasAttribute('data-bre-video-src')) {
+        // YouTube/Vimeo embeds: the iframe is stripped on import, the figure keeps
+        // the original URL. The video block re-checks it against embedAllowlist on render.
+        const src = sanitizeURL(node.getAttribute('data-bre-video-src'));
         if (src) blocks.push(makeBlock('video', { src, caption }));
       }
       break;

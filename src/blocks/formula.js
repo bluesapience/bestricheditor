@@ -57,12 +57,16 @@ blockRegistry.register('formula', {
     const latex = (block.data && block.data.latex) || '';
     const displayMode = block.data && block.data.displayMode != null ? block.data.displayMode : true;
     if (!latex) return '';
+    // The LaTeX source rides along as data-bre-latex so setHTML(getHTML()) can
+    // rebuild the formula block instead of keeping rendered KaTeX spans.
+    const open = `<div data-bre-type="formula" data-bre-latex="${escapeHTML(latex)}"${displayMode === false ? ' data-bre-display="false"' : ''}>`;
+    const fallback = `${open}<code class="bre-formula-error">${escapeHTML(latex)}</code></div>`;
     const katex = getKaTeX();
-    if (!katex) return `<code class="bre-formula-error">${escapeHTML(latex)}</code>`;
+    if (!katex) return fallback;
     try {
-      return katex.renderToString(latex, { displayMode, throwOnError: false, output: 'html' });
+      return open + katex.renderToString(latex, { displayMode, throwOnError: false, output: 'html' }) + '</div>';
     } catch {
-      return `<code class="bre-formula-error">${escapeHTML(latex)}</code>`;
+      return fallback;
     }
   },
 

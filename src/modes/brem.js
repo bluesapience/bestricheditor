@@ -95,7 +95,16 @@ export function createBremEditor(container, options = {}) {
     textarea.style.height = textarea.scrollHeight + 'px';
   }
 
+  let _docCache = null; // { key, doc } — repeat calls return the same object until something changes
   function getDoc() {
+    const c = _docCache;
+    if (c && c.markdown === markdown && c.id === _docId && c.blockId === _blockId && c.created === _created) return c.doc;
+    const doc = buildDoc();
+    _docCache = { markdown, id: _docId, blockId: _blockId, created: _created, doc };
+    return doc;
+  }
+
+  function buildDoc() {
     return {
       id: _docId,
       version: 1,
@@ -399,7 +408,7 @@ export function createBremEditor(container, options = {}) {
    */
   function getJSON(getOpts) {
     const doc = getDoc();
-    if (getOpts && getOpts.as === 'blocks') doc.blocks = markdownToBlocks(markdown);
+    if (getOpts && getOpts.as === 'blocks') return { ...doc, blocks: markdownToBlocks(markdown) };
     return doc;
   }
 

@@ -158,6 +158,23 @@ function runSanitize(html, { allowKaTeX = false, allowMedia = false, allowButton
 }
 
 /**
+ * Typed link targets: give scheme-less domains a scheme so "example.com/path"
+ * doesn't become a relative link. "www.x", "x.tld/…", "x.tld:8080" → https://;
+ * "a@b.tld" → mailto:. Anything with a scheme, or starting with / # ? . is kept.
+ */
+export function normalizeLinkURL(url) {
+  if (typeof url !== 'string') return '';
+  const t = url.trim();
+  if (!t || /^[a-z][a-z0-9+.-]*:/i.test(t) || /^[/#?.]/.test(t)) {
+    // "localhost:3000" parses as scheme "localhost:"; treat host:port as a domain.
+    if (!/^[\w-]+(\.[\w-]+)*:\d+(?:[/?#]|$)/.test(t)) return t;
+  }
+  if (/^[^\s@/]+@[\w-]+(\.[\w-]+)+$/.test(t)) return 'mailto:' + t;
+  if (/^(?:[\w-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#]|$)/i.test(t) || /^[\w-]+(\.[\w-]+)*:\d+(?:[/?#]|$)/.test(t)) return 'https://' + t;
+  return t;
+}
+
+/**
  * Sanitize a URL — allow only http, https, and mailto protocols.
  * Returns empty string for javascript: and data: URLs.
  */
