@@ -224,7 +224,7 @@ export function createEditor(container, options = {}) {
   });
   const inlineToolbar = createInlineToolbar(root, {
     handleLinkInsert, messages, isReadOnly: () => readOnly,
-    beforeFormat: undoCheckpoint, afterFormat: endTypingBurst,
+    beforeFormat: undoCheckpoint, afterFormat: finishCheckpoint,
   });
 
   ensurePastePipeline();
@@ -314,6 +314,11 @@ export function createEditor(container, options = {}) {
   function undoCheckpoint() {
     endTypingBurst();
     state.saveUndoSnapshot();
+  }
+  /** After a checkpointed command: drop the checkpoint if nothing changed; typing after it is a new step. */
+  function finishCheckpoint() {
+    state.discardSnapshotIfUnchanged();
+    endTypingBurst();
   }
 
   // ── Placeholder (editor-empty) ─────────────────────────────────────────────
@@ -433,6 +438,7 @@ export function createEditor(container, options = {}) {
   }
 
   function handleFocusIn(e) {
+    codeTabReleased = false;
     const cell = e.target.closest ? e.target.closest('[data-bre-table-row]') : null;
     if (cell) {
       const be = closestBlock(cell);
@@ -517,7 +523,7 @@ export function createEditor(container, options = {}) {
     const blocks = state.getBlocks();
     const last = blocks[blocks.length - 1];
     const p = makeBlock('paragraph', { html: '' });
-    state.saveUndoSnapshot();
+    undoCheckpoint();
     state.addBlock(p, last ? last.id : null);
     renderer.insertBlock(p, last ? last.id : null);
     updatePlaceholder();
@@ -570,7 +576,7 @@ export function createEditor(container, options = {}) {
       if (!block || block.type !== 'formula') return;
       const latex = await ask(messages.promptEditFormula, block.data.latex || '', { anchor: renderer.getBlockEl(block.id), spanWidth: true });
       if (latex === null || latex === undefined) return;
-      state.saveUndoSnapshot();
+      undoCheckpoint();
       replaceAnywhere(block.id, { ...block, data: { latex, displayMode: block.data.displayMode ?? true } });
       notifyChange();
       return;
@@ -675,7 +681,7 @@ export function createEditor(container, options = {}) {
   function duplicateBlock(blockId) {
     const { block, context } = state.findBlockAnywhere(blockId);
     if (!block) return;
-    state.saveUndoSnapshot();
+    undoCheckpoint();
     const copy = cloneWithNewIds(block);
     if (context === null) {
       state.addBlock(copy, blockId);
@@ -709,7 +715,7 @@ export function createEditor(container, options = {}) {
     if (url === null || url === undefined) return;
     const safe = url ? sanitizeURL(url) : '';
     if (url && !safe) { reportInvalidUrl(); return; }
-    state.saveUndoSnapshot();
+    undoCheckpoint();
     replaceAnywhere(block.id, { ...block, data: { ...block.data, src: safe } });
     notifyChange();
   }
@@ -721,7 +727,7 @@ export function createEditor(container, options = {}) {
     const blockId = blockEl.getAttribute('data-bre-block-id');
     const block = state.getBlock(blockId);
     if (!block || block.type !== 'table') return;
-    state.saveUndoSnapshot();
+    undoCheckpoint();
 
     let rows = block.data.rows.map(r => r.slice());
     switch (action) {
@@ -743,7 +749,7 @@ export function createEditor(container, options = {}) {
     const { block, context } = state.findBlockAnywhere(blockId);
     if (!block) return;
     clearSelection();
-    state.saveUndoSnapshot();
+    undoCheckpoint();
     let focusId = null;
     if (context === null) {
       const idx = state.getBlockIndex(blockId);
@@ -1043,16 +1049,16 @@ export function createEditor(container, options = {}) {
     // Tab indents code. Escape first releases it, so keyboard users can still Tab out.
     if (e.key === 'Escape' && fieldEl.getAttribute('data-bre-field') === 'code') { codeTabReleased = true; return; }
     if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey && fieldEl.getAttribute('data-bre-field') === 'code' && !codeTabReleased) {
-      e.preventDefault();
-      state.saveUndoSnapshot();
-      indentCode(fieldEl, e.shiftKey);
-      return;
+      undoCheckpoint();
+      const handled = indentCode(fieldEl, e.shiftKey);
+      finishCheckpoint();
+      if (handled) { e.preventDefault(); return; }
     }
     codeTabReleased = false;
 
     if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
       e.preventDefault();
-      state.saveUndoSnapshot();
+      undoCheckpoint();
       handleEnter(block, fieldEl, context);
       return;
     }
@@ -1063,7 +1069,7 @@ export function createEditor(container, options = {}) {
       if (fname !== 'html' && fname !== 'code') return;
       if (isCursorAtStart(fieldEl) && window.getSelection().isCollapsed) {
         e.preventDefault();
-        state.saveUndoSnapshot();
+        undoCheckpoint();
         handleBackspace(block, fieldEl, context);
       }
       return;
@@ -1084,9 +1090,10 @@ export function createEditor(container, options = {}) {
   // turn it into that block; "```" makes a code block and "---" a divider.
   // Only on typing (not paste), and only when the caret sits right after the
   // trigger. Undo restores the literal text.
-  const MD_PREFIX = /^(#{1,6}|[-*+]|\d{1,9}[.)]|&gt;)(?: |&nbsp;|\u00a0)/;
+  // Numbered lists only from "1. ": the model has no start number, so "12. " stays text.
+  const MD_PREFIX = /^(#{1,6}|[-*+]|1[.)]|&gt;)(?: |&nbsp;|\u00a0)/;
   function applyMarkdownShortcut(e, fieldEl, blockId) {
-    if (e.inputType && e.inputType !== 'insertText') return false;
+    if (e.inputType !== 'insertText' || e.isComposing || pasting) return false;
     const text = fieldEl.textContent.replace(/\u00a0/g, ' ');
     const caret = getCursorOffset(fieldEl);
     let next = null;
@@ -1098,7 +1105,7 @@ export function createEditor(container, options = {}) {
       after = makeBlock('paragraph', { html: '' });
     } else {
       const m = MD_PREFIX.exec(fieldEl.innerHTML);
-      const tm = /^(#{1,6}|[-*+]|\d{1,9}[.)]|>) /.exec(text);
+      const tm = /^(#{1,6}|[-*+]|1[.)]|>) /.exec(text);
       if (!m || !tm || caret !== tm[0].length) return false;
       const rest = fieldEl.innerHTML.slice(m[0].length);
       const p = tm[1];
@@ -1407,7 +1414,7 @@ export function createEditor(container, options = {}) {
         a.setAttribute('target', '_blank');
       }
     }
-    endTypingBurst(); // typing after the link is a separate undo step
+    finishCheckpoint(); // typing after the link is a separate undo step
   }
 
   // ── Paste ──────────────────────────────────────────────────────────────────
@@ -1444,7 +1451,12 @@ export function createEditor(container, options = {}) {
     notifyChange();
   }
 
+  let pasting = false; // the editor's own insertText during paste must not trigger Markdown shortcuts
   function handlePaste(e) {
+    pasting = true;
+    try { handlePasteInner(e); } finally { pasting = false; }
+  }
+  function handlePasteInner(e) {
     if (readOnly) return;
     const info = getFieldInfo(e.target);
     if (!info) {
@@ -1470,7 +1482,7 @@ export function createEditor(container, options = {}) {
 
     const html = cd.getData('text/html');
     const text = cd.getData('text/plain');
-    state.saveUndoSnapshot();
+    undoCheckpoint();
 
     // Code fields and captions: plain text only.
     if (info.fieldName !== 'html') {
@@ -1590,7 +1602,7 @@ export function createEditor(container, options = {}) {
     try {
       const safe = await uploadOne(first, { hook: opts.uploadImage, maxSize: opts.uploadMaxSize, messages });
       if (destroyed || readOnly || gen !== loadGen) return;
-      state.saveUndoSnapshot();
+      undoCheckpoint();
       const data = { src: safe, alt: first.name ? first.name.replace(/\.[^.]+$/, '') : '', caption: '' };
       const existing = replaceId ? state.findBlockAnywhere(replaceId).block : null;
       if (existing) {
@@ -1670,7 +1682,7 @@ export function createEditor(container, options = {}) {
       newData = { ...(item.defaultData || {}) };
     }
 
-    state.saveUndoSnapshot();
+    undoCheckpoint();
     const cur = state.findBlockAnywhere(targetId).block || block;
     const newBlock = { ...cur, type: item.type, data: newData };
     replaceAnywhere(targetId, newBlock);

@@ -179,6 +179,7 @@
 }
 .bre-brew-surface {
   min-height: var(--bre-min-height, 300px);
+  padding: var(--bre-pad, 10px); /* keeps text off the editor's edge */
   padding-bottom: var(--bre-tail, 3em);
   box-sizing: border-box;
 }
@@ -196,9 +197,4 @@
 .bre-editor[data-bre-dragover] {
   outline: 2px dashed var(--bre-focus, Highlight);
   outline-offset: 2px;
-}
-
-/* ── BREW writing surface: keep text off the editor's edge ────────────────── */
-.bre-brew-surface {
-  padding: var(--bre-pad, 10px);
 }

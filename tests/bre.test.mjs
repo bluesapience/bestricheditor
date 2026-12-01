@@ -1227,7 +1227,14 @@ test('P2: scheme-less links get https://, emails get mailto:, unsafe still rejec
   const { normalizeLinkURL, sanitizeURL } = await import('../src/utils/sanitize.js');
   assert.equal(normalizeLinkURL('example.com/path'), 'https://example.com/path');
   assert.equal(normalizeLinkURL('www.example.com'), 'https://www.example.com');
-  assert.equal(normalizeLinkURL('localhost:3000/x'), 'https://localhost:3000/x');
+  assert.equal(normalizeLinkURL('localhost:3000/x'), 'http://localhost:3000/x');
+  assert.equal(normalizeLinkURL('192.168.1.1/admin'), 'http://192.168.1.1/admin');
+  assert.equal(normalizeLinkURL('example.com:8080'), 'https://example.com:8080');
+  // Filenames and other schemes are left alone (sanitizeURL then decides).
+  for (const keep of ['file.txt', 'README.md', 'index.html#x', 'tel:5551234', 'v1.2', 'e.g']) {
+    assert.equal(normalizeLinkURL(keep), keep, keep);
+  }
+  assert.equal(sanitizeURL(normalizeLinkURL('tel:5551234')), '');
   assert.equal(normalizeLinkURL('me@example.com'), 'mailto:me@example.com');
   assert.equal(normalizeLinkURL('https://a.b/c'), 'https://a.b/c');
   assert.equal(normalizeLinkURL('/docs'), '/docs');
@@ -1292,7 +1299,7 @@ test('BRE: Markdown typing shortcuts convert paragraphs; undo restores the liter
     ed.setJSON(doc([para('p', '')]));
     const f = host.querySelector('[data-bre-field]');
     f.focus();
-    f.textContent = typed.replace(/ $/, ' ');
+    f.textContent = typed.replace(/ $/, '\u00a0');
     const r = document.createRange(); r.setStart(f.firstChild, typed.length); r.collapse(true);
     const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
     fire(f, 'input', { inputType: 'insertText', data: typed.slice(-1) });
@@ -1308,6 +1315,96 @@ test('BRE: Markdown typing shortcuts convert paragraphs; undo restores the liter
   const f = host.querySelector('[data-bre-field]');
   f.textContent = '# pasted';
   fire(f, 'input', { inputType: 'insertFromPaste' });
+  assert.equal(ed.getJSON().blocks[0].type, 'paragraph');
+  ed.destroy();
+});
+
+// ── 0.6.2 review regressions ──────────────────────────────────────────────────
+
+function setCaret(node, off) {
+  const r = document.createRange(); r.setStart(node, off); r.collapse(true);
+  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+}
+
+test('BRE undo: Enter then typing straight away undoes only the new text', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BRE' });
+  ed.setJSON(doc([para('p', '')]));
+  const fields = () => host.querySelectorAll('[data-bre-field]');
+  fields()[0].textContent = 'abc'; fire(fields()[0], 'input');
+  setCaret(fields()[0].firstChild, 3);
+  fire(fields()[0], 'keydown', { key: 'Enter' });
+  fields()[1].textContent = 'def'; fire(fields()[1], 'input');
+  fire(fields()[1], 'keydown', { key: 'z', ctrlKey: true });
+  assert.deepEqual(ed.getJSON().blocks.map((b) => b.data.html), ['abc', ''], 'first undo removes only "def"');
+  fire(host.querySelector('[data-bre-field]'), 'keydown', { key: 'z', ctrlKey: true });
+  assert.deepEqual(ed.getJSON().blocks.map((b) => b.data.html), ['abc'], 'second undo removes the split');
+  ed.destroy();
+});
+
+test('BRE undo: a formatting key that changes nothing adds no undo step and keeps redo', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BRE' });
+  ed.setJSON(doc([para('p', '')]));
+  const field = () => host.querySelector('[data-bre-field]');
+  field().textContent = 'abc'; fire(field(), 'input');
+  fire(field(), 'keydown', { key: 'b', ctrlKey: true }); // jsdom execCommand: no-op, like a collapsed caret
+  fire(field(), 'keydown', { key: 'z', ctrlKey: true });
+  assert.equal(ed.getJSON().blocks[0].data.html, '', 'one undo reverts the typing (no dead step)');
+  fire(field(), 'keydown', { key: 'b', ctrlKey: true });
+  fire(field(), 'keydown', { key: 'y', ctrlKey: true });
+  assert.equal(ed.getJSON().blocks[0].data.html, 'abc', 'redo survives a no-op Ctrl+B');
+  ed.destroy();
+});
+
+test('BRE: Tab in code passes through when the selection leaves the block; focus re-arms it', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BRE' });
+  ed.setJSON(doc([
+    { id: 'c1', type: 'code', data: { code: 'a', language: '' } },
+    para('p', 'outside'),
+    { id: 'c2', type: 'code', data: { code: 'b', language: '' } },
+  ]));
+  const [c1, , c2] = host.querySelectorAll('[data-bre-field]');
+  c1.focus();
+  const r = document.createRange();
+  r.setStart(c1.firstChild, 0);
+  r.setEnd(host.querySelectorAll('[data-bre-field]')[1].firstChild, 2);
+  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+  assert.equal(fire(c1, 'keydown', { key: 'Tab' }).defaultPrevented, false, 'Tab not swallowed');
+  assert.equal(ed.getJSON().blocks[0].data.code, 'a');
+  // Escape in c1, then focus c2: Tab indents again there.
+  setCaret(c1.firstChild, 0);
+  fire(c1, 'keydown', { key: 'Escape' });
+  c2.focus();
+  fire(c2, 'focusin');
+  setCaret(c2.firstChild, 0);
+  assert.equal(fire(c2, 'keydown', { key: 'Tab' }).defaultPrevented, true);
+  assert.equal(ed.getJSON().blocks[2].data.code, '  b');
+  ed.destroy();
+});
+
+test('BRE Markdown shortcuts: no conversion while composing, from editor paste, or for "12. "', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BRE' });
+  const tryType = (typed, props) => {
+    ed.setJSON(doc([para('p', '')]));
+    const f = host.querySelector('[data-bre-field]');
+    f.focus();
+    f.textContent = typed;
+    setCaret(f.firstChild, typed.length);
+    fire(f, 'input', { inputType: 'insertText', data: ' ', ...props });
+    return ed.getJSON().blocks[0].type;
+  };
+  assert.equal(tryType('# ', { isComposing: true }), 'paragraph');
+  assert.equal(tryType('12. '), 'paragraph');
+  assert.equal(tryType('1) '), 'numbered_list');
+  // Input with no inputType (synthetic) never converts.
+  ed.setJSON(doc([para('p', '')]));
+  const f = host.querySelector('[data-bre-field]');
+  f.textContent = '# ';
+  setCaret(f.firstChild, 2);
+  fire(f, 'input');
   assert.equal(ed.getJSON().blocks[0].type, 'paragraph');
   ed.destroy();
 });

@@ -16,7 +16,7 @@
 import { loadKaTeX, getKaTeX, ensureKaTeXStyles } from '../utils/katex-lazy.js';
 import { generateId } from '../utils/id.js';
 import { escapeHTML, caretAtEdge, indentCode } from '../utils/dom.js';
-import { sanitizeHTML, sanitizeURL, normalizeLinkURL } from '../utils/sanitize.js';
+import { sanitizeHTML, sanitizeURL, normalizeLinkURL, encodeLatexAttr, readLatex } from '../utils/sanitize.js';
 import { blockRegistry } from '../core/blockRegistry.js';
 import { createDialogs } from '../ui/dialog.js';
 import { cleanBlock } from '../utils/docHygiene.js';
@@ -220,7 +220,7 @@ function inlineHTMLOf(el) {
     // Store inline formulas as `$latex$` spans, not their rendered KaTeX markup.
     src = el.cloneNode(true);
     for (const f of src.querySelectorAll('[data-bre-type="formula"]')) {
-      f.textContent = `$${f.getAttribute('data-bre-latex') || ''}$`;
+      f.textContent = `$${readLatex(f) || ''}$`;
     }
   }
   const h = src.innerHTML;
@@ -368,7 +368,7 @@ export function createBrewEditor(container, options = {}) {
   const tpl = document.createElement('template');
 
   function formulaSpanHTML(latex, displayMode, rendered) {
-    const l = escapeHTML(latex);
+    const l = escapeHTML(encodeLatexAttr(latex));
     const disp = displayMode === false ? ' data-bre-display="false"' : '';
     return `<span data-bre-type="formula" data-bre-latex="${l}"${disp} contenteditable="false">${rendered != null ? rendered : escapeHTML('$' + latex + '$')}</span>`;
   }
@@ -571,7 +571,7 @@ export function createBrewEditor(container, options = {}) {
     if (!katex) return;
     for (const span of surface.querySelectorAll('[data-bre-type="formula"]')) {
       if (span.querySelector('.katex')) continue;
-      const latex = span.getAttribute('data-bre-latex') || '';
+      const latex = readLatex(span) || '';
       const isBlock = span.parentNode && span.parentNode.nodeName === 'P' &&
         (span.parentNode.textContent || '').trim() === (span.textContent || '').trim() &&
         span.getAttribute('data-bre-display') !== 'false';
@@ -616,7 +616,7 @@ export function createBrewEditor(container, options = {}) {
         if (formulaSpan && node.textContent.trim() === formulaSpan.textContent.trim()) {
           return {
             id, type: 'formula',
-            data: { latex: formulaSpan.getAttribute('data-bre-latex') || '', displayMode: formulaSpan.getAttribute('data-bre-display') !== 'false' },
+            data: { latex: readLatex(formulaSpan) || '', displayMode: formulaSpan.getAttribute('data-bre-display') !== 'false' },
           };
         }
         return { id, type: 'paragraph', data: { html: inlineHTMLOf(node) } };
@@ -1484,20 +1484,22 @@ export function createBrewEditor(container, options = {}) {
     scheduleChange();
   }
 
-  let codeTabReleased = false; // Escape in a code block lets the next Tab move focus
+  // Escape in a code block lets the next Tab move focus. Remembers which block,
+  // so moving the caret to another code block re-arms Tab-to-indent there.
+  let codeTabReleased = null;
   listen(surface, 'keydown', (e) => {
     const codeEl = !readOnly && (e.key === 'Tab' || e.key === 'Escape') && e.target.closest
       ? (() => { const s = window.getSelection(); const n = s && s.anchorNode; const el = n && (n.nodeType === 1 ? n : n.parentElement); return el && el.closest('pre[data-bre-type="code"] > code, pre[data-bre-type="code"]'); })()
       : null;
     if (codeEl && surface.contains(codeEl)) {
-      if (e.key === 'Escape') { codeTabReleased = true; return; }
-      if (!e.ctrlKey && !e.metaKey && !e.altKey && !codeTabReleased) {
+      if (e.key === 'Escape') { codeTabReleased = codeEl; return; }
+      // indentCode declines when the selection leaves the block: let Tab through then.
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && codeTabReleased !== codeEl && indentCode(codeEl, e.shiftKey)) {
         e.preventDefault();
-        indentCode(codeEl, e.shiftKey);
         return;
       }
     }
-    if (e.key !== 'Escape') codeTabReleased = false;
+    if (e.key !== 'Escape') codeTabReleased = null;
     // Arrow out of a table: ↓ from the last row / ↑ from the first row.
     const tcell = !readOnly && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && !e.shiftKey && !e.altKey
       && e.target.closest ? e.target.closest('[data-bre-table-row]') : null;
@@ -1578,13 +1580,13 @@ export function createBrewEditor(container, options = {}) {
       className: 'bre-brew-link-dialog',
       label: messages.formulaDialog,
       savedRange: null,
-      fields: [{ key: 'latex', placeholder: messages.formulaPlaceholder, value: formulaEl.getAttribute('data-bre-latex') || '' }],
+      fields: [{ key: 'latex', placeholder: messages.formulaPlaceholder, value: readLatex(formulaEl) || '' }],
       validate: (v) => (v.latex ? [] : ['latex']),
       onSave: ({ latex }) => {
         loadKaTeX().then(() => {
           if (destroyed) return;
           const rendered = renderKatex(latex, formulaEl.getAttribute('data-bre-display') !== 'false');
-          formulaEl.setAttribute('data-bre-latex', latex);
+          formulaEl.setAttribute('data-bre-latex', encodeLatexAttr(latex));
           if (rendered != null) formulaEl.innerHTML = rendered; // sanitized by renderKatex
           else formulaEl.textContent = `$${latex}$`;
           scheduleChange();

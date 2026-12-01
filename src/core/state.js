@@ -54,13 +54,30 @@ export function createState(initialDoc) {
 
   // ── History (reference snapshots) ──────────────────────────────────────────
 
+  let lastSnap = null; // { blocks, redo } of the most recent push, for discardSnapshotIfUnchanged
+
   function saveUndoSnapshot() {
     // Nothing changed since the last snapshot (no-op key presses): don't push a
     // duplicate or wipe the redo stack.
-    if (undoStack.length && undoStack[undoStack.length - 1] === doc.blocks) return;
+    if (undoStack.length && undoStack[undoStack.length - 1] === doc.blocks) { lastSnap = null; return; }
     undoStack.push(doc.blocks);
     if (undoStack.length > MAX_HISTORY) undoStack.shift();
+    lastSnap = { blocks: doc.blocks, redo: redoStack };
     redoStack = [];
+  }
+
+  /**
+   * Take back the snapshot just pushed when the operation after it changed
+   * nothing (Ctrl+B on a collapsed caret, Shift+Tab on an unindented line):
+   * no dead undo step, and the redo stack comes back.
+   */
+  function discardSnapshotIfUnchanged() {
+    const s = lastSnap;
+    lastSnap = null;
+    if (s && doc.blocks === s.blocks && undoStack[undoStack.length - 1] === s.blocks) {
+      undoStack.pop();
+      redoStack = s.redo;
+    }
   }
 
   function undo() {
@@ -234,6 +251,7 @@ export function createState(initialDoc) {
     replaceBlocksSilently,
     subscribe,
     saveUndoSnapshot,
+    discardSnapshotIfUnchanged,
     undo,
     redo,
     canUndo,

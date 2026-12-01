@@ -1469,7 +1469,7 @@ test('BREW: Markdown typing shortcuts', () => {
     const surface = host.querySelector('.bre-brew-surface');
     surface.focus();
     const p = surface.querySelector('p');
-    p.replaceChildren(document.createTextNode(typed.replace(/ $/, ' ')));
+    p.replaceChildren(document.createTextNode(typed.replace(/ $/, '\u00a0')));
     const r = document.createRange(); r.setStart(p.firstChild, typed.length); r.collapse(true);
     const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
     const ev = new window.Event('input', { bubbles: true });
@@ -1481,4 +1481,40 @@ test('BREW: Markdown typing shortcuts', () => {
     assert.doesNotMatch(JSON.stringify(blocks[0].data), /#|```|---|&gt;/, 'trigger text removed: ' + typed);
     ed.destroy();
   }
+});
+
+// ── 0.6.2 review regressions ──────────────────────────────────────────────────
+
+test('formulas with ]> --> or </style in the LaTeX survive JSON and HTML round-trips in every mode', async () => {
+  const { loadKaTeX } = await import('../src/utils/katex-lazy.js');
+  await loadKaTeX();
+  const tricky = ['a[i]>b', 'x-->y', 'a]]>b', '\\text{</style>}', '50\\%', 'p<q'];
+  const src = doc(tricky.map((latex, i) => ({ id: 'f' + i, type: 'formula', data: { latex, displayMode: i % 2 === 0 } })));
+  for (const mode of ['BRE', 'BREW', 'BREM']) {
+    const a = createEditor(mount(), { mode });
+    a.setJSON(src);
+    if (mode !== 'BREM') {
+      assert.deepEqual(a.getJSON().blocks.map((b) => b.data.latex), tricky, `${mode}: setJSON keeps the LaTeX`);
+    }
+    const b = createEditor(mount(), { mode: 'BRE' });
+    b.setHTML(a.getHTML());
+    const got = b.getJSON().blocks;
+    assert.deepEqual(got.map((x) => x.type), tricky.map(() => 'formula'), `${mode}: all come back as formulas`);
+    assert.deepEqual(got.map((x) => x.data.latex), tricky, `${mode}: LaTeX intact`);
+    a.destroy(); b.destroy();
+  }
+});
+
+test('setHTML: formula attributes on other elements, and stray content in .bre-columns, are not lost', () => {
+  const b = createEditor(mount(), { mode: 'BRE' });
+  b.setHTML('<ul><li data-bre-type="formula" data-bre-latex="x">item</li><li>two</li></ul>'
+    + '<p data-bre-type="formula" data-bre-latex="y">real paragraph</p>');
+  assert.deepEqual(b.getJSON().blocks.map((x) => [x.type, x.data.html]),
+    [['bulleted_list', 'item'], ['bulleted_list', 'two'], ['paragraph', 'real paragraph']]);
+  b.setHTML('<div class="bre-columns"><p>STRAY</p><div class="bre-column"><p>L</p></div><div class="bre-column"><p>R</p></div>tail</div>');
+  const text = JSON.stringify(b.getJSON().blocks);
+  for (const s of ['STRAY', 'L', 'R', 'tail']) assert.match(text, new RegExp(s), s + ' kept');
+  b.setHTML('<figure data-bre-video-src="mailto:a@b.c"></figure><figure data-bre-video-src="//evil.example/x"></figure>');
+  assert.ok(!b.getJSON().blocks.some((x) => x.type === 'video'), 'video import is http(s) only');
+  b.destroy();
 });

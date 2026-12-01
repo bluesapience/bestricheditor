@@ -15,7 +15,7 @@
  *    the BREM parser reads an all-blank header row as "no header". Side effect:
  *    a headed table whose header cells are all blank reads back as headerless.
  */
-import { sanitizeHTML } from './sanitize.js';
+import { sanitizeHTML, readLatex } from './sanitize.js';
 
 const _warned = new Set();
 function warnOnce(key, msg) {
@@ -57,7 +57,7 @@ function nodeToMd(node, inStrong) {
   const tag = node.nodeName.toUpperCase();
 
   if (node.getAttribute('data-bre-type') === 'formula') {
-    const latex = node.getAttribute('data-bre-latex');
+    const latex = readLatex(node);
     if (latex != null) return `$${latex}$`;
   }
   if (node.classList && node.classList.contains('katex')) {

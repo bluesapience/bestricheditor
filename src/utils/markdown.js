@@ -11,7 +11,7 @@
  * $$math$$ and backslash escapes (\*, \_, \$ ...).
  */
 import { getKaTeX } from './katex-lazy.js';
-import { sanitizeURL, sanitizeHTML } from './sanitize.js';
+import { sanitizeURL, sanitizeHTML, encodeLatexAttr } from './sanitize.js';
 import { generateId } from './id.js';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -171,7 +171,7 @@ function processInline(text, ctx = {}) {
   const len = text.length;
 
   const mathSpan = (tex) =>
-    `<span data-bre-type="formula" data-bre-latex="${escapeHTML(tex)}">$${escapeHTML(tex)}$</span>`;
+    `<span data-bre-type="formula" data-bre-latex="${escapeHTML(encodeLatexAttr(tex))}">$${escapeHTML(tex)}$</span>`;
 
   while (i < len) {
     const ch = text[i];
@@ -195,12 +195,12 @@ function processInline(text, ctx = {}) {
           if (katex) {
             try {
               const rendered = katex.renderToString(tex, { displayMode: true, throwOnError: true, output: 'html' });
-              out += `<span class="bre-katex-block" data-bre-type="formula" data-bre-latex="${escapeHTML(tex)}">${rendered}</span>`;
+              out += `<span class="bre-katex-block" data-bre-type="formula" data-bre-latex="${escapeHTML(encodeLatexAttr(tex))}">${rendered}</span>`;
             } catch {
-              out += `<code data-bre-type="formula" data-bre-latex="${escapeHTML(tex)}">${escapeHTML(tex)}</code>`;
+              out += `<code data-bre-type="formula" data-bre-latex="${escapeHTML(encodeLatexAttr(tex))}">${escapeHTML(tex)}</code>`;
             }
           } else {
-            out += `<code data-bre-type="formula" data-bre-latex="${escapeHTML(tex)}">${escapeHTML(tex)}</code>`;
+            out += `<code data-bre-type="formula" data-bre-latex="${escapeHTML(encodeLatexAttr(tex))}">${escapeHTML(tex)}</code>`;
           }
         }
         i = end + 2;
@@ -221,7 +221,7 @@ function processInline(text, ctx = {}) {
             continue;
           }
           const katex = getKaTeX();
-          const attrs = `data-bre-type="formula" data-bre-latex="${escapeHTML(tex)}" data-bre-display="false"`;
+          const attrs = `data-bre-type="formula" data-bre-latex="${escapeHTML(encodeLatexAttr(tex))}" data-bre-display="false"`;
           if (katex) {
             try {
               out += `<span ${attrs}>${katex.renderToString(tex, { displayMode: false, throwOnError: true, output: 'html' })}</span>`;

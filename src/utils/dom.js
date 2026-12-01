@@ -220,6 +220,8 @@ export function indentCode(el, outdent) {
     if (outdent) {
       const n = /^ {0,2}/.exec(line)[0].length || (line[0] === '\t' ? 1 : 0);
       d = -n; line = line.slice(n);
+    } else if (line === '' && lines.length > 1) {
+      d = 0; // keep blank lines blank
     } else {
       d = INDENT.length; line = INDENT + line;
     }

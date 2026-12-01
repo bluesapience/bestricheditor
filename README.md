@@ -288,8 +288,10 @@ Pass any of these as `uploadImage`.
 
 All modes expose the same methods:
 
+> `getJSON()` returns a shared object in every mode: repeat calls return the same object until the document changes, so treat it as read-only. Copy it (`structuredClone(editor.getJSON())`) before you modify it.
+
 ```js
-editor.getJSON()          // -> Document
+editor.getJSON()          // -> Document (read-only: repeat calls return the same object until an edit)
 editor.setJSON(doc)       // load a Document
 editor.getHTML()          // -> sanitized HTML string
 editor.setHTML(html)      // parse HTML and load it as blocks

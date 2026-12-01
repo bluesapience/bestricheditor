@@ -5,7 +5,7 @@
  * inline html is then read from already-clean nodes (no per-block re-sanitize).
  */
 import { generateId } from './id.js';
-import { sanitizeURL, sanitizeToFragment } from './sanitize.js';
+import { sanitizeURL, sanitizeToFragment, decodeLatexAttr, readLatex } from './sanitize.js';
 import { blockRegistry } from '../core/blockRegistry.js';
 
 const BLOCK_SELECTOR =
@@ -47,28 +47,36 @@ const FORMULA_SEL = '[data-bre-type="formula"]';
  * (the block model's form) and standalone ones can become formula blocks.
  */
 function normalizeFormulas(root) {
-  for (const el of root.querySelectorAll(FORMULA_SEL)) {
-    const latex = el.getAttribute('data-bre-latex');
-    if (latex == null) { el.removeAttribute('data-bre-type'); continue; }
-    if (el.tagName !== 'SPAN' && el.tagName !== 'DIV') {
-      const span = document.createElement('span');
-      span.setAttribute('data-bre-type', 'formula');
-      span.setAttribute('data-bre-latex', latex);
-      if (el.getAttribute('data-bre-display') === 'false') span.setAttribute('data-bre-display', 'false');
-      el.replaceWith(span);
-      span.textContent = `$${latex}$`;
-    } else {
-      for (const a of Array.from(el.attributes)) {
-        if (a.name !== 'data-bre-type' && a.name !== 'data-bre-latex' && a.name !== 'data-bre-display') el.removeAttribute(a.name);
-      }
-      el.textContent = `$${latex}$`;
+  for (const el of Array.from(root.querySelectorAll(FORMULA_SEL))) {
+    const raw = el.getAttribute('data-bre-latex');
+    const tag = el.tagName;
+    // Only the carriers the editor writes (span/div, and BREM's <code> fallback)
+    // are formulas. On anything else (li, td, p, h1…) the attributes are dropped
+    // and the element keeps its own content.
+    if (raw == null || (tag !== 'SPAN' && tag !== 'DIV' && tag !== 'CODE')) {
+      el.removeAttribute('data-bre-type');
+      el.removeAttribute('data-bre-latex');
+      el.removeAttribute('data-bre-display');
+      continue;
     }
+    const inline = el.getAttribute('data-bre-display') === 'false';
+    let out = el;
+    if (tag === 'CODE') {
+      out = document.createElement('span');
+      el.replaceWith(out);
+    } else {
+      for (const a of Array.from(el.attributes)) el.removeAttribute(a.name);
+    }
+    out.setAttribute('data-bre-type', 'formula');
+    out.setAttribute('data-bre-latex', raw); // stays encoded, as stored in block html
+    if (inline) out.setAttribute('data-bre-display', 'false');
+    out.textContent = `$${decodeLatexAttr(raw)}$`;
   }
 }
 
 function formulaBlock(el) {
   return makeBlock('formula', {
-    latex: el.getAttribute('data-bre-latex') || '',
+    latex: readLatex(el) || '',
     displayMode: el.getAttribute('data-bre-display') !== 'false',
   });
 }
@@ -87,7 +95,13 @@ function soleFormula(el) {
 
 /** `.bre-columns` → a columns block (2–4 columns), or null when it doesn't fit. */
 function columnsBlock(el) {
-  const cols = Array.from(el.children).filter((c) => c.classList.contains('bre-column'));
+  // Anything besides the columns themselves (stray text or blocks) → not ours:
+  // return null so the generic unwrap keeps every piece of content.
+  const cols = [];
+  for (const n of el.childNodes) {
+    if (n.nodeType === Node.ELEMENT_NODE && n.classList.contains('bre-column')) cols.push(n);
+    else if (n.nodeType === Node.ELEMENT_NODE || (n.nodeType === Node.TEXT_NODE && n.nodeValue.trim())) return null;
+  }
   if (cols.length < 2 || cols.length > 4) return null;
   const columns = cols.map((c) => {
     const sub = [];
@@ -333,7 +347,7 @@ function processBlockNode(node, tag, blocks) {
         // YouTube/Vimeo embeds: the iframe is stripped on import, the figure keeps
         // the original URL. The video block re-checks it against embedAllowlist on render.
         const src = sanitizeURL(node.getAttribute('data-bre-video-src'));
-        if (src) blocks.push(makeBlock('video', { src, caption }));
+        if (/^https?:\/\//i.test(src)) blocks.push(makeBlock('video', { src, caption }));
       }
       break;
     }

@@ -158,19 +158,53 @@ function runSanitize(html, { allowKaTeX = false, allowMedia = false, allowButton
 }
 
 /**
- * Typed link targets: give scheme-less domains a scheme so "example.com/path"
- * doesn't become a relative link. "www.x", "x.tld/…", "x.tld:8080" → https://;
- * "a@b.tld" → mailto:. Anything with a scheme, or starting with / # ? . is kept.
+ * `data-bre-latex` encoding. DOMPurify drops any attribute whose value contains
+ * `]>`, `-->` or `</style|title|textarea`, which ordinary LaTeX can (`a[i]>b`).
+ * `%`, `<` and `>` are percent-encoded so the source always survives; other
+ * characters stay readable. Values written before 0.6.2 decode unchanged unless
+ * they literally contain `%25`, `%3C` or `%3E`.
+ */
+export function encodeLatexAttr(latex) {
+  return String(latex).replace(/[%<>]/g, (c) => (c === '%' ? '%25' : c === '<' ? '%3C' : '%3E'));
+}
+export function decodeLatexAttr(value) {
+  if (value == null) return null;
+  return String(value).replace(/%(25|3C|3E)/gi, (_, h) => ({ '25': '%', '3C': '<', '3E': '>' })[h.toUpperCase()]);
+}
+/** The LaTeX source of a formula element, or null when it has none. */
+export function readLatex(el) {
+  return decodeLatexAttr(el.getAttribute('data-bre-latex'));
+}
+
+// Typed "name.ext" with nothing after it is a file, not a host.
+const FILE_EXT = /\.(?:txt|md|markdown|pdf|html?|xml|json|ya?ml|csv|tsv|m?js|cjs|ts|jsx|tsx|css|scss|py|rb|php|java|c|cpp|h|go|rs|sh|zip|gz|tar|png|jpe?g|gif|webp|svg|ico|bmp|mp3|mp4|wav|ogg|webm|mov|docx?|xlsx?|pptx?|odt|rtf|log|ini|cfg|toml|lock)$/i;
+const DOMAIN = /^(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}$/u;
+
+/**
+ * Typed link targets: give scheme-less hosts a scheme so "example.com/path"
+ * doesn't become a relative link.
+ *  - "example.com/…", "www.x.y", "münchen.de", "example.com:8080" → https://
+ *  - "localhost", "localhost:3000", "192.168.1.1/admin"            → http://
+ *  - "me@example.com"                                               → mailto:
+ * Kept as typed: anything with a scheme (tel:, javascript: — sanitizeURL decides),
+ * paths starting with / # ? ., and bare filenames such as "file.txt".
  */
 export function normalizeLinkURL(url) {
   if (typeof url !== 'string') return '';
   const t = url.trim();
-  if (!t || /^[a-z][a-z0-9+.-]*:/i.test(t) || /^[/#?.]/.test(t)) {
-    // "localhost:3000" parses as scheme "localhost:"; treat host:port as a domain.
-    if (!/^[\w-]+(\.[\w-]+)*:\d+(?:[/?#]|$)/.test(t)) return t;
+  if (!t || /^[/#?.]/.test(t)) return t;
+  const cut = t.search(/[/?#]/);
+  const host = cut === -1 ? t : t.slice(0, cut);
+  const rest = cut === -1 ? '' : t.slice(cut);
+  const portMatch = /^(.*?)(:\d{1,5})?$/.exec(host);
+  const name = portMatch[1];
+  if (/^(?:localhost|(?:\d{1,3}\.){3}\d{1,3})$/i.test(name)) return 'http://' + t;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(t) && !(portMatch[2] && DOMAIN.test(name))) return t; // a real scheme
+  if (/^[^\s@/:]+@(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}$/u.test(t)) return 'mailto:' + t;
+  if (DOMAIN.test(name)) {
+    if (!portMatch[2] && !rest.startsWith('/') && !/^www\./i.test(name) && FILE_EXT.test(name)) return t;
+    return 'https://' + t;
   }
-  if (/^[^\s@/]+@[\w-]+(\.[\w-]+)+$/.test(t)) return 'mailto:' + t;
-  if (/^(?:[\w-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#]|$)/i.test(t) || /^[\w-]+(\.[\w-]+)*:\d+(?:[/?#]|$)/.test(t)) return 'https://' + t;
   return t;
 }
 
