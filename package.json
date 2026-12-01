@@ -1,6 +1,6 @@
 {
   "name": "bestricheditor",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "One library, every editing style — block editor (BRE), Markdown (BREM), and WYSIWYG (BREW). Native JS, no frameworks.",
   "type": "module",
   "main": "dist/bre.umd.cjs",
@@ -95,13 +95,13 @@
     {
       "name": "ESM entry (min+gz)",
       "path": "dist/bre.esm.js",
-      "limit": "45 kB",
+      "limit": "48 kB",
       "gzip": true
     },
     {
       "name": "UMD core (min+gz, no formulas)",
       "path": "dist/bre.umd.js",
-      "limit": "55 kB",
+      "limit": "59 kB",
       "gzip": true
     },
     {

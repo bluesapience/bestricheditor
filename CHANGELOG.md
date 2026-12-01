@@ -5,6 +5,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-01
+
+### Added
+- **Markdown typing shortcuts in BRE and BREW.** At the start of a paragraph, `# ` … `###### `, `- ` / `* ` / `+ `, `1. `, `> `, ` ``` ` and `---` turn it into a heading, list, quote, code block or divider. Pasted text is not converted, and in BRE one Undo restores the literal text.
+- **Tab indents code** in BRE and BREW code blocks; Shift+Tab outdents, and also works on several selected lines. Press Escape first to Tab out of the block.
+
+### Fixed
+- **Virtualized BRE no longer goes blank on a backward jump.** Jumping up by more than the render window (scrollbar drag, Home, `scrollTo`, anchor links) threw `NotFoundError` from `insertBefore` and left no blocks rendered until the next scroll.
+- **`setHTML(getHTML())` keeps formulas, YouTube/Vimeo videos and columns.** Exported formulas carry `data-bre-type="formula"`, `data-bre-latex` and `data-bre-display`, and embedded videos carry `data-bre-video-src` on their `<figure>`. The importer reads these attributes and `.bre-columns`. BREW and BREM still flatten columns, by design.
+- **Inserting a table from the slash menu focuses the first cell.** BRE tables also start with empty cells that show placeholders, as in BREW, instead of literal "Header 1 / Header 2" text.
+- **Undo is finer-grained in BRE.** Bold, italic, underline, inline code and links are each their own undo step. Typing pauses longer than a second start a new step, and continuous typing gets a checkpoint every 5 seconds.
+- **Links without a scheme**, such as `example.com/path`, become `https://example.com/path` instead of a relative link, and `name@example.com` becomes `mailto:`.
+- **Shortcut labels** show `Ctrl+` on Windows and Linux, and `⌘` only on Apple platforms.
+- **BREW** has padding around its writing surface in the default theme.
+- **Duplicate block ids** passed to BRE `setJSON()` get fresh ids; the first occurrence keeps its id.
+- **BREM `getHTML()`** no longer wraps each image or video figure in empty `<p></p>` pairs.
+- **`getJSON()` returns the same object** on repeat calls in BREW and BREM, as it already did in BRE, until something changes.
+
+### Docs
+- CSP: documents that contain formulas need `style-src-attr 'unsafe-inline'` in every build, because KaTeX uses inline styles.
+
 ## [0.6.0] - 2026-11-24
 
 ### Added
