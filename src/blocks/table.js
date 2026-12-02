@@ -12,7 +12,7 @@ blockRegistry.register('table', {
     const rows =
       block.data && Array.isArray(block.data.rows) && block.data.rows.length > 0
         ? block.data.rows
-        : [['Header 1', 'Header 2'], ['', '']];
+        : [['', ''], ['', '']]; // empty cells show the header/cell placeholders
 
     const hasHeader = block.data?.hasHeader !== false;
     const wrapper = document.createElement('div');

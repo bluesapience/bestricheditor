@@ -19,7 +19,7 @@ const MARK_DEFS = [
  * @param {{ handleLinkInsert: (fieldEl: HTMLElement) => void }} opts
  * @returns {{ destroy: () => void, handleMark: (mark: string) => void }}
  */
-export function createInlineToolbar(root, { handleLinkInsert, messages, isReadOnly = () => false }) {
+export function createInlineToolbar(root, { handleLinkInsert, messages, isReadOnly = () => false, beforeFormat = () => {}, afterFormat = () => {} }) {
   const toolbar = document.createElement('div');
   toolbar.className = 'bre-inline-toolbar';
   toolbar.setAttribute('role', 'toolbar');
@@ -118,6 +118,7 @@ export function createInlineToolbar(root, { handleLinkInsert, messages, isReadOn
   }
 
   function handleMark(mark) {
+    beforeFormat();
     if (mark === 'bold')           document.execCommand('bold');
     else if (mark === 'italic')    document.execCommand('italic');
     else if (mark === 'underline') document.execCommand('underline');
@@ -126,6 +127,7 @@ export function createInlineToolbar(root, { handleLinkInsert, messages, isReadOn
       else wrapInCode();
       notifyFieldChanged();
     }
+    afterFormat();
     updateActiveStates();
   }
 

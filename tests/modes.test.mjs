@@ -1,4 +1,4 @@
-import { mount, tick } from './env.mjs';
+import { mount, tick, execLog } from './env.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createEditor } from '../src/core/editor.js';
@@ -1391,5 +1391,797 @@ test('BREW: adding a link from the toolbar opens the same full-width dialog unde
   assert.equal(dlg.style.width, '800px');
   assert.equal(dlg.style.top, '106px');
   assert.equal(dlg.querySelector('input').value, 'this', 'selected text prefilled');
+  ed.destroy();
+});
+
+test('setHTML(getHTML()) keeps formulas, embedded video and columns in every mode', async () => {
+  const { loadKaTeX } = await import('../src/utils/katex-lazy.js');
+  await loadKaTeX();
+  const src = doc([
+    { id: 'f1', type: 'formula', data: { latex: 'E=mc^2', displayMode: true } },
+    { id: 'f2', type: 'formula', data: { latex: 'a<b', displayMode: false } },
+    { id: 'v', type: 'video', data: { src: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', caption: 'clip' } },
+    { id: 'c', type: 'columns', data: { columns: [
+      [{ id: 'l', type: 'paragraph', data: { html: 'LEFT' } }],
+      [{ id: 'r', type: 'paragraph', data: { html: 'RIGHT <span data-bre-type="formula" data-bre-latex="x">$x$</span>' } }],
+    ] } },
+    { id: 'img', type: 'image', data: { src: 'https://example.com/a.png', alt: 'a', caption: '' } },
+  ]);
+  for (const mode of ['BRE', 'BREW', 'BREM']) {
+    const a = createEditor(mount(), { mode });
+    a.setJSON(src);
+    const html = a.getHTML();
+    assert.doesNotMatch(html, /<p>\s*<\/p>/, `${mode}: no empty <p> pairs`);
+    const b = createEditor(mount(), { mode: 'BRE' });
+    b.setHTML(html);
+    const blocks = b.getJSON().blocks;
+    const types = blocks.map((x) => x.type);
+    const f = blocks.filter((x) => x.type === 'formula');
+    assert.deepEqual(f.map((x) => [x.data.latex, x.data.displayMode]), [['E=mc^2', true], ['a<b', false]], `${mode}: formulas`);
+    const v = blocks.find((x) => x.type === 'video');
+    assert.ok(v, `${mode}: video kept (${types})`);
+    assert.match(v.data.src, /dQw4w9WgXcQ/);
+    if (mode === 'BRE') { // BREW and BREM flatten columns on load, by design
+      const c = blocks.find((x) => x.type === 'columns');
+      assert.ok(c, `${mode}: columns kept (${types})`);
+      assert.equal(c.data.columns.length, 2);
+      assert.equal(c.data.columns[0][0].data.html, 'LEFT');
+      assert.match(c.data.columns[1][0].data.html, /data-bre-latex="x"/);
+    }
+    assert.ok(types.includes('image'), `${mode}: image kept`);
+    a.destroy(); b.destroy();
+  }
+});
+
+test('setHTML: hostile data-bre-video-src and formula attributes are neutralised', () => {
+  const b = createEditor(mount(), { mode: 'BRE' });
+  b.setHTML('<figure data-bre-video-src="javascript:alert(1)"></figure><div data-bre-type="formula" data-bre-latex="x" onclick="alert(1)" style="color:red"><img src=x onerror=alert(1)></div>');
+  const blocks = b.getJSON().blocks;
+  assert.ok(!blocks.some((x) => x.type === 'video'));
+  assert.deepEqual(blocks.map((x) => x.type), ['formula']);
+  assert.doesNotMatch(b.getHTML(), /onclick|onerror|javascript:/);
+  b.destroy();
+});
+
+test('getJSON(): repeat calls return the same object in BREW and BREM until something changes', () => {
+  for (const mode of ['BREW', 'BREM']) {
+    const ed = createEditor(mount(), { mode });
+    ed.setJSON(FIXTURE);
+    const a = ed.getJSON();
+    assert.equal(ed.getJSON(), a, `${mode}: same object`);
+    if (mode === 'BREM') {
+      const blocks = ed.getJSON({ as: 'blocks' });
+      assert.notEqual(blocks, a);
+      assert.equal(ed.getJSON().blocks[0].type, 'markdown', 'as:blocks does not mutate the cached doc');
+    }
+    ed.setHTML('<p>changed</p>');
+    assert.notEqual(ed.getJSON(), a, `${mode}: new object after a change`);
+    ed.destroy();
+  }
+});
+
+test('BREW: Markdown typing shortcuts', () => {
+  const cases = [['# ', 'heading'], ['## ', 'heading'], ['- ', 'bulleted_list'], ['1. ', 'numbered_list'], ['> ', 'quote'], ['```', 'code'], ['---', 'divider']];
+  for (const [typed, type] of cases) {
+    const host = mount();
+    const ed = createEditor(host, { mode: 'BREW' });
+    ed.setJSON(doc([{ id: 'p', type: 'paragraph', data: { html: '' } }]));
+    const surface = host.querySelector('.bre-brew-surface');
+    surface.focus();
+    const p = surface.querySelector('p');
+    p.replaceChildren(document.createTextNode(typed.replace(/ $/, '\u00a0')));
+    const r = document.createRange(); r.setStart(p.firstChild, typed.length); r.collapse(true);
+    const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+    const ev = new window.Event('input', { bubbles: true });
+    ev.inputType = 'insertText';
+    p.dispatchEvent(ev);
+    const blocks = ed.getJSON().blocks;
+    assert.equal(blocks[0].type, type, typed);
+    if (type === 'heading') assert.equal(blocks[0].data.level, typed.trim().length);
+    assert.doesNotMatch(JSON.stringify(blocks[0].data), /#|```|---|&gt;/, 'trigger text removed: ' + typed);
+    ed.destroy();
+  }
+});
+
+// ── 0.6.2 review regressions ──────────────────────────────────────────────────
+
+test('formulas with ]> --> or </style in the LaTeX survive JSON and HTML round-trips in every mode', async () => {
+  const { loadKaTeX } = await import('../src/utils/katex-lazy.js');
+  await loadKaTeX();
+  const tricky = ['a[i]>b', 'x-->y', 'a]]>b', '\\text{</style>}', '50\\%', 'p<q'];
+  const src = doc(tricky.map((latex, i) => ({ id: 'f' + i, type: 'formula', data: { latex, displayMode: i % 2 === 0 } })));
+  for (const mode of ['BRE', 'BREW', 'BREM']) {
+    const a = createEditor(mount(), { mode });
+    a.setJSON(src);
+    if (mode !== 'BREM') {
+      assert.deepEqual(a.getJSON().blocks.map((b) => b.data.latex), tricky, `${mode}: setJSON keeps the LaTeX`);
+    }
+    const b = createEditor(mount(), { mode: 'BRE' });
+    b.setHTML(a.getHTML());
+    const got = b.getJSON().blocks;
+    assert.deepEqual(got.map((x) => x.type), tricky.map(() => 'formula'), `${mode}: all come back as formulas`);
+    assert.deepEqual(got.map((x) => x.data.latex), tricky, `${mode}: LaTeX intact`);
+    a.destroy(); b.destroy();
+  }
+});
+
+test('setHTML: formula attributes on other elements, and stray content in .bre-columns, are not lost', () => {
+  const b = createEditor(mount(), { mode: 'BRE' });
+  b.setHTML('<ul><li data-bre-type="formula" data-bre-latex="x">item</li><li>two</li></ul>'
+    + '<p data-bre-type="formula" data-bre-latex="y">real paragraph</p>');
+  assert.deepEqual(b.getJSON().blocks.map((x) => [x.type, x.data.html]),
+    [['bulleted_list', 'item'], ['bulleted_list', 'two'], ['paragraph', 'real paragraph']]);
+  b.setHTML('<div class="bre-columns"><p>STRAY</p><div class="bre-column"><p>L</p></div><div class="bre-column"><p>R</p></div>tail</div>');
+  const text = JSON.stringify(b.getJSON().blocks);
+  for (const s of ['STRAY', 'L', 'R', 'tail']) assert.match(text, new RegExp(s), s + ' kept');
+  b.setHTML('<figure data-bre-video-src="mailto:a@b.c"></figure><figure data-bre-video-src="//evil.example/x"></figure>');
+  assert.ok(!b.getJSON().blocks.some((x) => x.type === 'video'), 'video import is http(s) only');
+  b.destroy();
+});
+
+// ── Review round 3: hang, BREW code/shortcuts, links, legacy formulas ─────────
+
+test('Markdown: a "|" line that is not a table does not hang (all modes)', async () => {
+  const { markdownToBlocks, parseMarkdown: pm } = await import('../src/utils/markdown.js');
+  for (const md of ['|a', '| total | count', 'x\n|a|b|\n', '|a|\n|b|\n', 'text\n| not a table']) {
+    const blocks = markdownToBlocks(md);
+    assert.ok(blocks.length > 0, JSON.stringify(md));
+    assert.match(pm(md), /<p>/);
+  }
+  for (const mode of ['BRE', 'BREW', 'BREM']) {
+    const ed = createEditor(mount(), { mode });
+    ed.setJSON(doc([{ id: 'm', type: 'markdown', data: { markdown: '| total | count' } }]));
+    assert.match(ed.getHTML(), /total/);
+    ed.destroy();
+  }
+});
+
+test('formulas stored by 0.6.1 and earlier with ]> in data-bre-latex load in every mode', async () => {
+  const { loadKaTeX } = await import('../src/utils/katex-lazy.js');
+  await loadKaTeX();
+  const legacy = doc([{ id: 'p', type: 'paragraph', data: { html: 'see <span data-bre-type="formula" data-bre-latex="a[i]&gt;b" data-bre-display="false">$a[i]&gt;b$</span> here' } }]);
+  for (const mode of ['BRE', 'BREW', 'BREM']) {
+    const ed = createEditor(mount(), { mode });
+    ed.setJSON(legacy);
+    // The source must survive in getJSON's stored html (not just the span's $…$ text).
+    const jb = ed.getJSON({ as: 'blocks' }).blocks.find((x) => /see/.test(x.data.html || ''));
+    const js = jb && new DOMParser().parseFromString(jb.data.html, 'text/html').querySelector('[data-bre-type="formula"]');
+    const { readLatex: rl } = await import('../src/utils/sanitize.js');
+    assert.equal(js && rl(js), 'a[i]>b', `${mode}: LaTeX kept in getJSON`);
+    const b = createEditor(mount(), { mode: 'BRE' });
+    b.setHTML(ed.getHTML());
+    const p = b.getJSON().blocks.find((x) => /see/.test(x.data.html || ''));
+    assert.ok(p, `${mode}: paragraph kept`);
+    const span = new DOMParser().parseFromString(p.data.html, 'text/html').querySelector('[data-bre-type="formula"]');
+    assert.ok(span, `${mode}: formula span kept`);
+    const { readLatex } = await import('../src/utils/sanitize.js');
+    assert.equal(readLatex(span), 'a[i]>b', `${mode}: source intact after HTML round-trip`);
+    ed.destroy(); b.destroy();
+  }
+});
+
+test('formula sources containing a literal %3C or %25 are not rewritten', () => {
+  const tricky = ['50\\%25', '\\href{x%3Cb%3E}{y}', 'a%3Eb'];
+  for (const mode of ['BRE', 'BREW']) {
+    const a = createEditor(mount(), { mode });
+    a.setJSON(doc(tricky.map((latex, i) => ({ id: 'f' + i, type: 'formula', data: { latex, displayMode: true } }))));
+    const b = createEditor(mount(), { mode: 'BRE' });
+    b.setHTML(a.getHTML());
+    assert.deepEqual(b.getJSON().blocks.map((x) => x.data.latex), tricky, mode);
+    a.destroy(); b.destroy();
+  }
+});
+
+test('HTML import: inline-only formula paragraph stays a paragraph; empty data-bre-latex keeps text', () => {
+  const a = createEditor(mount(), { mode: 'BRE' });
+  a.setJSON(doc([{ id: 'p', type: 'paragraph', data: { html: '<span data-bre-type="formula" data-bre-latex="x" data-bre-display="false">$x$</span>' } }]));
+  const b = createEditor(mount(), { mode: 'BRE' });
+  b.setHTML(a.getHTML());
+  assert.equal(b.getJSON().blocks[0].type, 'paragraph');
+  b.setHTML('<div data-bre-type="formula" data-bre-latex="">text</div>');
+  assert.equal(b.getJSON().blocks[0].type, 'paragraph');
+  assert.match(b.getJSON().blocks[0].data.html, /text/);
+  a.destroy(); b.destroy();
+});
+
+test('BREM getHTML: media with surrounding text emits no empty <p></p>', () => {
+  const ed = createEditor(mount(), { mode: 'BREM' });
+  ed.setJSON(doc([{ id: 'm', type: 'markdown', data: { markdown: '![a](https://e.com/a.png) after\n\nbefore ![b](https://e.com/b.png) ![c](https://e.com/c.png)' } }]));
+  const html = ed.getHTML();
+  assert.doesNotMatch(html, /<p>\s*<\/p>/);
+  assert.equal((html.match(/<figure/g) || []).length, 3);
+  assert.match(html, /<p>after<\/p>/);
+  ed.destroy();
+});
+
+function brewTypeShortcut(ed, host, typed, props = {}) {
+  ed.setJSON(doc([{ id: 'p', type: 'paragraph', data: { html: '' } }]));
+  const surface = host.querySelector('.bre-brew-surface');
+  surface.focus();
+  const p = surface.querySelector('p');
+  p.replaceChildren(document.createTextNode(typed));
+  const r = document.createRange(); r.setStart(p.firstChild, typed.length); r.collapse(true);
+  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+  const ev = new window.Event('input', { bubbles: true });
+  Object.assign(ev, { inputType: 'insertText' }, props);
+  p.dispatchEvent(ev);
+  return ed.getJSON().blocks[0];
+}
+
+test('BREW Markdown shortcuts: not while composing, not on paste, not "12. ", not when disabled', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  assert.equal(brewTypeShortcut(ed, host, '# ', { isComposing: true }).type, 'paragraph');
+  const twelve = brewTypeShortcut(ed, host, '12. ');
+  assert.equal(twelve.type, 'paragraph');
+  assert.match(twelve.data.html, /12\./, 'number kept');
+  assert.equal(brewTypeShortcut(ed, host, '1) ').type, 'numbered_list');
+  // Paste of "---" through the editor's own plain-text path.
+  ed.setJSON(doc([{ id: 'p', type: 'paragraph', data: { html: 'x' } }]));
+  const surface = host.querySelector('.bre-brew-surface');
+  const p = surface.querySelector('p');
+  p.replaceChildren();
+  const r = document.createRange(); r.setStart(p, 0); r.collapse(true);
+  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+  const pe = new window.Event('paste', { bubbles: true, cancelable: true });
+  pe.clipboardData = { getData: (t) => (t === 'text/plain' ? '---' : ''), files: [], items: [], types: ['text/plain'] };
+  p.dispatchEvent(pe);
+  assert.ok(!ed.getJSON().blocks.some((b) => b.type === 'divider'), 'pasted --- stays text');
+  ed.destroy();
+  const host2 = mount();
+  const off = createEditor(host2, { mode: 'BREW', markdownShortcuts: false });
+  assert.equal(brewTypeShortcut(off, host2, '# ').type, 'paragraph');
+  off.destroy();
+});
+
+test('BREW code: <br> inside <pre> reads as a newline; multi-line Tab keeps lines; Esc+Shift+Tab leaves', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  ed.setJSON(doc([{ id: 'c', type: 'code', data: { code: 'x', language: '' } }]));
+  const code = host.querySelector('pre code');
+  // What Chrome leaves after Enter / multi-line insertText inside <pre>.
+  code.replaceChildren('one', document.createElement('br'), 'two', document.createElement('br'), 'three');
+  assert.equal(ed.getJSON().blocks[0].data.code, 'one\ntwo\nthree');
+  host.querySelector('.bre-brew-surface').focus();
+  const r = document.createRange(); r.selectNodeContents(code);
+  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+  const tab = (props) => { const e = new window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true, ...props }); code.dispatchEvent(e); return e; };
+  assert.equal(tab().defaultPrevented, true);
+  assert.equal(ed.getJSON().blocks[0].data.code, '  one\n  two\n  three');
+  code.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  code.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Shift', shiftKey: true, bubbles: true }));
+  assert.equal(tab({ shiftKey: true }).defaultPrevented, false, 'Shift+Tab after Escape leaves');
+  assert.equal(ed.getJSON().blocks[0].data.code, '  one\n  two\n  three');
+  ed.destroy();
+});
+
+// ── Review round 4: BREW lists, undo cleanup, perf paths, sanitizer hook ──────
+
+test('BREW list and divider shortcuts make top-level blocks; text after the trigger is kept', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  for (const [typed, type] of [['- ', 'bulleted_list'], ['1. ', 'numbered_list']]) {
+    ed.setJSON(doc([{ id: 'a', type: 'paragraph', data: { html: 'first' } }, { id: 'p', type: 'paragraph', data: { html: '' } }]));
+    const surface = host.querySelector('.bre-brew-surface');
+    surface.focus();
+    const p = surface.querySelectorAll('p')[1];
+    p.replaceChildren(document.createTextNode(typed.replace(/ $/, '\u00a0') + 'rest'));
+    const r = document.createRange(); r.setStart(p.firstChild, typed.length); r.collapse(true);
+    const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+    const ev = new window.Event('input', { bubbles: true }); ev.inputType = 'insertText';
+    p.dispatchEvent(ev);
+    const blocks = ed.getJSON().blocks;
+    assert.deepEqual(blocks.map((b) => b.type), ['paragraph', type], typed);
+    assert.equal(blocks[1].data.html, 'rest', typed);
+    assert.doesNotMatch(ed.getHTML(), /<p>\s*<[uo]l>/, 'no list nested in a paragraph');
+    assert.ok(surface.querySelector(':scope > ul, :scope > ol'), 'list is a direct child of the surface');
+  }
+  ed.destroy();
+});
+
+test('BREW: an emptied document keeps its paragraph (native undo intact) and shows the placeholder on it', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  ed.setJSON(doc([{ id: 'p', type: 'paragraph', data: { html: 'x' } }]));
+  const surface = host.querySelector('.bre-brew-surface');
+  const p = surface.querySelector('p');
+  assert.equal(p.hasAttribute('data-bre-empty'), false);
+  for (const inputType of ['deleteContentBackward', 'historyUndo']) {
+    p.replaceChildren(document.createElement('br'));
+    const ev = new window.Event('input', { bubbles: true }); ev.inputType = inputType;
+    p.dispatchEvent(ev);
+    assert.equal(surface.childNodes.length, 1, inputType + ': paragraph kept');
+    assert.ok(p.getAttribute('data-bre-empty'), inputType + ': placeholder shown');
+    assert.equal(ed.isEmpty(), true);
+  }
+  p.replaceChildren('typed');
+  const ev = new window.Event('input', { bubbles: true }); ev.inputType = 'insertText'; ev.data = 'd';
+  p.dispatchEvent(ev);
+  assert.equal(p.hasAttribute('data-bre-empty'), false, 'placeholder goes away once there is text');
+  ed.destroy();
+});
+
+test('BREW: a display-off formula block and an inline-only formula paragraph keep their types', () => {
+  const ed = createEditor(mount(), { mode: 'BREW' });
+  ed.setJSON(doc([
+    { id: 'f', type: 'formula', data: { latex: 'x', displayMode: false } },
+    { id: 'p', type: 'paragraph', data: { html: '<span data-bre-type="formula" data-bre-latex="y" data-bre-display="false">$y$</span>' } },
+  ]));
+  assert.deepEqual(ed.getJSON().blocks.map((b) => b.type), ['formula', 'paragraph']);
+  ed.setHTML('<p><span data-bre-type="formula" data-bre-latex="z" data-bre-display="false">$z$</span></p>');
+  assert.equal(ed.getJSON().blocks[0].type, 'paragraph');
+  ed.destroy();
+});
+
+test('BREW code: a trailing <br> placeholder is not an extra newline', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  ed.setJSON(doc([{ id: 'c', type: 'code', data: { code: 'x', language: '' } }]));
+  const code = host.querySelector('pre code');
+  code.replaceChildren('one', document.createElement('br'), document.createElement('br'));
+  assert.equal(ed.getJSON().blocks[0].data.code, 'one\n');
+  ed.destroy();
+});
+
+test('Code indent: large selections are one rewrite and one input; small BREW ones stay native', async () => {
+  // BREW's native path is bounded by lines × block length (NATIVE_INDENT_BUDGET).
+  const { execLog } = await import('./env.mjs');
+  const lines = Array.from({ length: 300 }, (_, i) => 'line ' + i);
+  for (const mode of ['BRE', 'BREW']) {
+    const host = mount();
+    const ed = createEditor(host, { mode });
+    ed.setJSON(doc([{ id: 'c', type: 'code', data: { code: lines.join('\n'), language: '' } }]));
+    const field = mode === 'BRE' ? host.querySelector('[data-bre-field="code"]') : host.querySelector('pre code');
+    (mode === 'BRE' ? field : host.querySelector('.bre-brew-surface')).focus();
+    const r = document.createRange(); r.selectNodeContents(field);
+    const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+    let inputs = 0;
+    const count = () => inputs++;
+    host.addEventListener('input', count);
+    execLog.length = 0;
+    field.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    host.removeEventListener('input', count);
+    assert.equal(ed.getJSON().blocks[0].data.code, lines.map((l) => '  ' + l).join('\n'), mode);
+    assert.equal(inputs, 1, `${mode}: one input event`);
+    assert.equal(execLog.filter(([c]) => c === 'insertText' || c === 'delete').length, 0, `${mode}: no per-line execCommand`);
+    ed.destroy();
+  }
+  // Up to 20 lines in BREW: per-line native edits (browser undo keeps working).
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  ed.setJSON(doc([{ id: 'c', type: 'code', data: { code: 'a\nb\nc', language: '' } }]));
+  const code = host.querySelector('pre code');
+  host.querySelector('.bre-brew-surface').focus();
+  const r = document.createRange(); r.selectNodeContents(code);
+  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+  execLog.length = 0;
+  code.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+  assert.equal(ed.getJSON().blocks[0].data.code, '  a\n  b\n  c');
+  assert.equal(execLog.filter(([c]) => c === 'insertText').length, 3, 'one native insert per line');
+  ed.destroy();
+});
+
+test('Sanitizer: legacy formula sources upgrade in every attribute form; look-alike text is untouched; no throw on lone surrogates', async () => {
+  const { sanitizeHTML, readLatex, latexAttrs } = await import('../src/utils/sanitize.js');
+  const read = (html) => {
+    const el = new DOMParser().parseFromString(sanitizeHTML(html), 'text/html').querySelector('[data-bre-type="formula"]');
+    return el && readLatex(el);
+  };
+  assert.equal(read('<span data-bre-type="formula" data-bre-latex="a]&gt;b">x</span>'), 'a]>b');
+  assert.equal(read('<span data-bre-type="formula" DATA-BRE-LATEX="a]&gt;b">x</span>'), 'a]>b');
+  assert.equal(read('<span data-bre-type="formula" data-bre-latex=a]&gt;b>x</span>'), 'a]>b');
+  assert.equal(read('<span data-bre-type="formula" data-bre-latex="x--&gt">x</span>'), 'x-->');
+  assert.equal(read('<span title="a>b" data-bre-type="formula" data-bre-latex="a]&gt;b">x</span>'), 'a]>b');
+  const cap = sanitizeHTML('<figure data-bre-caption="use data-bre-latex=\'a>b\' ok"><img src="https://e.com/a.png"></figure>');
+  assert.match(cap, /data-bre-caption="use data-bre-latex='a&gt;b' ok"/, 'caption text not rewritten');
+  assert.doesNotThrow(() => sanitizeHTML('<span data-bre-latex="&#xD800;&lt;">x</span>'));
+  assert.doesNotThrow(() => latexAttrs('a<\uD800'));
+});
+
+test('BREM: getHTML is cached per render and refreshed after a change', () => {
+  const ed = createEditor(mount(), { mode: 'BREM' });
+  ed.setJSON(doc([{ id: 'm', type: 'markdown', data: { markdown: Array.from({ length: 2000 }, (_, i) => 'para ' + i).join('\n\n') } }]));
+  const a = ed.getHTML();
+  const frag = ed.getHTML();
+  assert.equal(frag, a, 'repeat call returns the cached string');
+  ed.setJSON(doc([{ id: 'm', type: 'markdown', data: { markdown: 'changed' } }]));
+  assert.notEqual(ed.getHTML(), a);
+  assert.match(ed.getHTML(), /changed/);
+  ed.destroy();
+});
+
+test('Markdown: separator rows, image inside bold, and indented sole formulas', async () => {
+  const { parseMarkdown: pm, markdownToBlocks: mb } = await import('../src/utils/markdown.js');
+  const md = '| total | count\n| a-b | 3\n| c | 4';
+  assert.doesNotMatch(pm(md), /<table/, 'a "-" in a data row is not a separator');
+  assert.match(pm(md), /a-b/);
+  assert.match(pm('| h |\n| :-- |\n| x |'), /<table/);
+  const html = pm('**![a](https://e.com/a.png)** tail');
+  assert.doesNotMatch(html, /<p>(\s|<strong><\/strong>)*<\/p>/, 'no empty paragraph');
+  assert.doesNotMatch(html, /<strong>\s*<figure/, 'figure not inside <strong>');
+  assert.match(html, /<p><strong> ?<\/strong> ?tail<\/p>|<p>(<strong><\/strong>)?\s*tail<\/p>/);
+  assert.match(pm('  $x^2$'), /^<div data-bre-type="formula"/);
+  assert.equal(mb('  $x^2$')[0].type, 'formula');
+});
+
+// ── Review round 5: BREW shortcuts next to lists / around formulas, code <br> ──
+
+function brewTyped(host, ed, html, pIndex, typed) {
+  ed.setHTML(html);
+  const surface = host.querySelector('.bre-brew-surface');
+  surface.focus();
+  const p = surface.querySelectorAll(':scope > p')[pIndex];
+  const t = document.createTextNode(typed.replace(/ $/, '\u00a0'));
+  p.insertBefore(t, p.firstChild);
+  const r = document.createRange(); r.setStart(t, typed.length); r.collapse(true);
+  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+  const ev = new window.Event('input', { bubbles: true }); ev.inputType = 'insertText'; ev.data = typed.slice(-1);
+  p.dispatchEvent(ev);
+  return surface;
+}
+
+test('BREW list/divider shortcuts next to a list leave the text as typed (no lossy conversion); headings still convert', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  const kinds = () => ed.getJSON().blocks.map((b) => b.type + ':' + (b.data.html ?? ''));
+  // Chrome would merge a replaced range into the adjacent list and lose the text,
+  // and a direct DOM conversion corrupts native undo: so these don't convert.
+  brewTyped(host, ed, '<p>x</p><ul><li>b</li></ul>', 0, '- ');
+  assert.deepEqual(kinds(), ['paragraph:- x', 'bulleted_list:b']);
+  brewTyped(host, ed, '<ol><li>a</li></ol><p>x</p>', 0, '1. ');
+  assert.deepEqual(kinds(), ['numbered_list:a', 'paragraph:1. x']);
+  // A heading next to a list converts (formatBlock is clean there).
+  brewTyped(host, ed, '<p>x</p><ul><li>b</li></ul>', 0, '# ');
+  assert.deepEqual(kinds(), ['heading:x', 'bulleted_list:b']);
+  // Away from lists, lists convert as usual.
+  brewTyped(host, ed, '<p>first</p><p>x</p>', 1, '- ');
+  assert.deepEqual(kinds(), ['paragraph:first', 'bulleted_list:x']);
+  ed.destroy();
+});
+
+test('BREW shortcut in a paragraph with an inline formula does not fire; the formula stays intact', async () => {
+  const { loadKaTeX } = await import('../src/utils/katex-lazy.js');
+  await loadKaTeX();
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  ed.setJSON(doc([{ id: 'p', type: 'paragraph', data: { html: 'see <span data-bre-type="formula" data-bre-latex="x^2" data-bre-display="false">$x^2$</span> here' } }]));
+  await tick(20);
+  const surface = host.querySelector('.bre-brew-surface');
+  const p = surface.querySelector('p');
+  const f0 = p.querySelector('[data-bre-type="formula"]');
+  surface.focus(); // before placing the caret: focusing can reset the selection
+  const t = document.createTextNode('## ');
+  p.insertBefore(t, p.firstChild);
+  const r = document.createRange(); r.setStart(t, 3); r.collapse(true);
+  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+  const ev = new window.Event('input', { bubbles: true }); ev.inputType = 'insertText'; ev.data = ' ';
+  p.dispatchEvent(ev);
+  assert.equal(surface.querySelector(':scope > h2'), null, 'not converted');
+  assert.equal(p.querySelector('[data-bre-type="formula"]'), f0, 'formula element untouched');
+  assert.equal(f0.getAttribute('contenteditable'), 'false');
+  assert.ok(f0.querySelector('.katex'));
+  const b = ed.getJSON().blocks[0];
+  assert.equal(b.type, 'paragraph');
+  assert.match(b.data.html, /^##(?:&nbsp;|\u00a0)see <span data-bre-type="formula"/);
+  ed.destroy();
+});
+
+test('BREW code: Tab maps positions through <br> without rewriting them (trailing empty line kept)', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  ed.setJSON(doc([{ id: 'c', type: 'code', data: { code: 'x', language: '' } }]));
+  const code = host.querySelector('pre code');
+  // Chrome after "line1", Enter, Enter: two newlines + its trailing placeholder.
+  code.replaceChildren('line1', document.createElement('br'), document.createElement('br'), document.createElement('br'));
+  assert.equal(ed.getJSON().blocks[0].data.code, 'line1\n\n');
+  host.querySelector('.bre-brew-surface').focus();
+  const r = document.createRange(); r.setStart(code, 3); r.collapse(true); // before the placeholder <br>
+  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+  code.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+  assert.equal(ed.getJSON().blocks[0].data.code, 'line1\n\n  ');
+  assert.ok(code.querySelectorAll('br').length >= 2, 'existing <br>s were not rewritten to text');
+  ed.destroy();
+});
+
+test('readLatex falls back to the plain attribute when the encoded one is malformed', async () => {
+  const { readLatex } = await import('../src/utils/sanitize.js');
+  const el = document.createElement('span');
+  el.setAttribute('data-bre-latex', 'x');
+  el.setAttribute('data-bre-latex-enc', '%E0%A4%A');
+  assert.equal(readLatex(el), 'x');
+});
+
+test('Markdown table-separator check stays linear on near-miss lines', async () => {
+  const { parseMarkdown: pm } = await import('../src/utils/markdown.js');
+  const line = '| a |\n|-' + ' '.repeat(100000) + 'x';
+  const t0 = Date.now();
+  pm(line);
+  assert.ok(Date.now() - t0 < 2000, 'quadratic backtracking would take many seconds here');
+  for (const sep of ['| --- | :--: |', '|---|', '| -- ', '|-|-|', '| --- |  ', '|:-:']) {
+    assert.match(pm('| h | i |\n' + sep + '\n| a | b |'), /<table/, sep);
+  }
+});
+
+// ── Review round 6: empty document output, placeholder copies, <div> lines, indent cap ──
+
+test('BREW: an emptied document reads as empty (getHTML "" and no blocks); an empty heading does not', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  ed.setJSON(doc([{ id: 'p', type: 'paragraph', data: { html: 'x' } }]));
+  const surface = host.querySelector('.bre-brew-surface');
+  const p = surface.querySelector('p');
+  p.replaceChildren(document.createElement('br'));
+  const ev = new window.Event('input', { bubbles: true }); ev.inputType = 'deleteContentBackward';
+  p.dispatchEvent(ev);
+  assert.equal(ed.getHTML(), '');
+  assert.deepEqual(ed.getJSON().blocks, []);
+  ed.setJSON(doc([{ id: 'h', type: 'heading', data: { level: 1, html: '' } }]));
+  assert.equal(ed.getJSON().blocks[0].type, 'heading');
+  ed.destroy();
+});
+
+test('BREW: a placeholder copied onto a new line by Enter is cleared', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  ed.setJSON(doc([{ id: 'p', type: 'paragraph', data: { html: '' } }]));
+  const surface = host.querySelector('.bre-brew-surface');
+  const p1 = surface.querySelector('p') || surface.appendChild(document.createElement('p'));
+  p1.setAttribute('data-bre-empty', 'x');
+  const p2 = p1.cloneNode(true); // what Chrome does on Enter
+  surface.appendChild(p2);
+  const ev = new window.Event('input', { bubbles: true }); ev.inputType = 'insertParagraph';
+  p2.dispatchEvent(ev);
+  assert.equal(surface.querySelectorAll('[data-bre-empty]').length, 0);
+  ed.destroy();
+});
+
+test('BREW: shortcuts work on the bare <div> line Chrome creates after leaving a list', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  ed.setHTML('<p>a</p>');
+  const surface = host.querySelector('.bre-brew-surface');
+  const div = document.createElement('div');
+  surface.appendChild(div);
+  surface.focus();
+  const t = document.createTextNode('# ');
+  div.appendChild(t);
+  const r = document.createRange(); r.setStart(t, 2); r.collapse(true);
+  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+  const ev = new window.Event('input', { bubbles: true }); ev.inputType = 'insertText'; ev.data = ' ';
+  div.dispatchEvent(ev);
+  assert.deepEqual(ed.getJSON().blocks.map((b) => b.type), ['paragraph', 'heading']);
+  ed.destroy();
+});
+
+test('BREW code: many short selected lines use the one-step rewrite (no per-line command)', async () => {
+  const { execLog } = await import('./env.mjs');
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  const lines = Array.from({ length: 300 }, (_, i) => String(i % 10));
+  ed.setJSON(doc([{ id: 'c', type: 'code', data: { code: lines.join('\n'), language: '' } }]));
+  const code = host.querySelector('pre code');
+  host.querySelector('.bre-brew-surface').focus();
+  const r = document.createRange(); r.selectNodeContents(code);
+  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+  execLog.length = 0;
+  code.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+  assert.equal(execLog.filter(([c]) => c === 'insertText').length, 0);
+  assert.equal(ed.getJSON().blocks[0].data.code, lines.map((l) => '  ' + l).join('\n'));
+  ed.destroy();
+});
+
+// ── Pre-release review: neighbours, undo seed, loaded empty paragraph, parser ──
+
+test('BREW list/divider shortcuts leave the block below untouched', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  for (const [trig, type] of [['- ', 'bulleted_list'], ['1. ', 'numbered_list'], ['---', 'divider']]) {
+    for (const [below, belowType] of [['<h2>Head</h2>', 'heading'], ['<pre><code>x = 1\ny = 2</code></pre>', 'code'], ['<blockquote>q</blockquote>', 'quote']]) {
+      const surface = brewTyped(host, ed, '<p>intro</p><p>x</p>' + below, 1, trig);
+      if (trig === '---') continue; // "---x" isn't a trigger; covered below
+      const types = ed.getJSON().blocks.map((b) => b.type);
+      assert.deepEqual(types, ['paragraph', type, belowType], trig + below);
+      assert.ok(surface.querySelector(':scope > ul, :scope > ol'));
+    }
+  }
+  ed.setJSON(doc([
+    { id: 'a', type: 'paragraph', data: { html: 'intro' } },
+    { id: 'b', type: 'paragraph', data: { html: '' } },
+    { id: 'c', type: 'heading', data: { level: 2, html: 'Head' } },
+  ]));
+  const p = host.querySelectorAll('.bre-brew-surface > p')[1];
+  p.replaceChildren('---');
+  const r = document.createRange(); r.setStart(p.firstChild, 3); r.collapse(true);
+  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+  const ev = new window.Event('input', { bubbles: true }); ev.inputType = 'insertText'; ev.data = '-';
+  p.dispatchEvent(ev);
+  const types = ed.getJSON().blocks.map((b) => b.type);
+  assert.equal(types[1], 'divider');
+  assert.equal(types[types.length - 1], 'heading');
+  ed.destroy();
+});
+
+test('BREW: focusing an empty editor gives the caret a paragraph; the document still reads as empty', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  ed.focus();
+  const surface = host.querySelector('.bre-brew-surface');
+  assert.equal(surface.innerHTML.replace(/ data-bre-[a-z-]+="[^"]*"/g, ''), '<p><br></p>');
+  assert.equal(ed.getHTML(), '');
+  assert.deepEqual(ed.getJSON().blocks, []);
+  ed.destroy();
+  const ro = mount();
+  const ed2 = createEditor(ro, { mode: 'BREW', readOnly: true });
+  ed2.focus();
+  assert.equal(ro.querySelector('.bre-brew-surface').childNodes.length, 0, 'read-only stays empty');
+  ed2.destroy();
+});
+
+test('BREW: a loaded empty paragraph keeps its block and id until the user edits', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  ed.setJSON(doc([{ id: 'keep', type: 'paragraph', data: { html: '' } }]));
+  assert.deepEqual(ed.getJSON().blocks.map((b) => [b.id, b.type]), [['keep', 'paragraph']]);
+  const p = host.querySelector('.bre-brew-surface > p');
+  const fire = () => { const ev = new window.Event('input', { bubbles: true }); ev.inputType = 'deleteContentBackward'; p.dispatchEvent(ev); };
+  p.replaceChildren('a'); fire();
+  assert.equal(ed.getJSON().blocks[0].data.html, 'a');
+  p.replaceChildren(document.createElement('br')); fire();
+  assert.deepEqual(ed.getJSON().blocks, [], 'emptied by the user');
+  assert.equal(ed.getHTML(), '');
+  ed.destroy();
+});
+
+test('Markdown: runs of unclosed delimiters parse in linear time, with unchanged results', () => {
+  const t0 = Date.now();
+  for (const s of ['[a]('.repeat(40000), '['.repeat(60000), '['.repeat(60000) + ']', '['.repeat(60000) + '](', '[a](" '.repeat(30000), '!['.repeat(40000),
+    'x' + '_a '.repeat(50000), '<u>'.repeat(50000), '[a](' + ' '.repeat(60000) + 'y z)', 'x' + '_'.repeat(40001)]) parseMarkdown(s);
+  assert.ok(Date.now() - t0 < 4000, 'took ' + (Date.now() - t0) + ' ms');
+  assert.match(parseMarkdown('[a]("x [b](https://e.com) c'), /<a href="https:\/\/e\.com"[^>]*>b<\/a>/);
+  assert.match(parseMarkdown('[x [y](https://e.com) [z](https://f.com "t)")'), /href="https:\/\/e\.com"[\s\S]*href="https:\/\/f\.com"/);
+  assert.match(parseMarkdown('[x](  https://e.com   "a b"  )'), /<a href="https:\/\/e\.com"/);
+  assert.match(parseMarkdown('_a *b <u>c</u>* d_'), /<em>a <em>b <u>c<\/u><\/em> d<\/em>/);
+});
+
+test('HTML import: upper-case formula attributes are read', () => {
+  const ed = createEditor(mount(), { mode: 'BRE' });
+  ed.setHTML('<p>a <SPAN DATA-BRE-TYPE="formula" DATA-BRE-LATEX="x^2"><span class="katex">r</span></SPAN> b</p>');
+  const html = ed.getJSON().blocks[0].data.html;
+  assert.match(html, /\$x\^2\$/);
+  assert.doesNotMatch(html, /katex/);
+  ed.destroy();
+});
+
+test('BREW: Backspace keeps the lone empty paragraph, and still works when there is something to delete', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  const surface = host.querySelector('.bre-brew-surface');
+  const blocked = () => {
+    const ev = new window.Event('beforeinput', { bubbles: true, cancelable: true }); ev.inputType = 'deleteContentBackward';
+    return !surface.firstChild.dispatchEvent(ev);
+  };
+  ed.focus();
+  assert.equal(blocked(), true, 'focused empty editor');
+  ed.setJSON(doc([{ id: 'k', type: 'paragraph', data: { html: '' } }]));
+  assert.equal(blocked(), true, 'loaded empty paragraph');
+  surface.firstChild.replaceChildren('a');
+  assert.equal(blocked(), false, 'text');
+  ed.setJSON(doc([{ id: 'a', type: 'paragraph', data: { html: '' } }, { id: 'b', type: 'paragraph', data: { html: '' } }]));
+  assert.equal(blocked(), false, 'two empty paragraphs');
+  ed.setJSON(doc([{ id: 'h', type: 'heading', data: { level: 1, html: '' } }]));
+  surface.focus();
+  window.getSelection().collapse(surface.firstChild, 0);
+  assert.equal(blocked(), true, 'empty heading');
+  assert.equal(surface.firstChild.nodeName, 'P', 'becomes a paragraph');
+  ed.setJSON(doc([{ id: 'k', type: 'quote', data: { html: '' } }]));
+  surface.focus();
+  window.getSelection().collapse(surface.firstChild, 0);
+  assert.equal(blocked(), true, 'empty quote');
+  assert.equal(surface.innerHTML.replace(/ data-bre-[a-z-]+="[^"]*"/g, ''), '<p><br></p>', 'quote becomes a plain paragraph');
+  ed.setJSON(doc([{ id: 'k', type: 'code', data: { code: '', language: '' } }]));
+  assert.equal(blocked(), true, 'empty code block');
+  assert.equal(ed.getJSON().blocks[0].type, 'code', 'code block stays');
+  for (const html of ['\u00a0', '<br><br>']) {
+    ed.setJSON(doc([{ id: 'k', type: 'paragraph', data: { html: 'x' } }]));
+    surface.firstChild.innerHTML = html;
+    assert.equal(blocked(), false, 'spaces / soft break: ' + html);
+  }
+  ed.destroy();
+});
+
+test('BREW: the Code button on an empty paragraph puts the caret inside the code block', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  ed.focus();
+  const btn = host.querySelector('button[data-brew-cmd="code"]');
+  window.getSelection().collapse(host.querySelector('.bre-brew-surface > p'), 0); // jsdom's focus() moves it to the root
+  btn.dispatchEvent(new window.Event('mousedown', { bubbles: true, cancelable: true }));
+  const surface = host.querySelector('.bre-brew-surface');
+  const code = surface.querySelector('pre code');
+  if (code) {
+    assert.ok(code.contains(window.getSelection().anchorNode));
+    assert.equal(window.getSelection().anchorOffset, 0, 'caret before the placeholder line');
+    assert.ok(code.querySelector('br'), 'a line to type on: Chrome types outside an empty <code>');
+    assert.equal(ed.getJSON().blocks[0].data.code, '');
+  } else assert.fail('no code block');
+  ed.destroy();
+});
+
+test('Markdown tables: loose separator rows are accepted, data rows are not', () => {
+  for (const sep of ['|---+---|', '| ---- | |', '| -- - | --- |', '| --- | :--: |']) {
+    assert.match(parseMarkdown('| a | b |\n' + sep + '\n| 1 | 2 |'), /<table/, sep);
+  }
+  for (const row of ['| a-b | 3 |', '| + | - |', '| | |']) {
+    assert.doesNotMatch(parseMarkdown('| a | b |\n' + row + '\n| 1 | 2 |'), /<table/, row);
+  }
+});
+
+test('BREW heading/quote shortcuts convert a paragraph with soft breaks whole; a trigger after a break stays text', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  const fireAt = (p, node, trig) => {
+    window.getSelection().collapse(node, trig.length);
+    const ev = new window.Event('input', { bubbles: true }); ev.inputType = 'insertText'; ev.data = ' ';
+    p.dispatchEvent(ev);
+  };
+  const fresh = (...nodes) => {
+    ed.setJSON(doc([{ id: 'p', type: 'paragraph', data: { html: 'x' } }]));
+    const p = host.querySelector('.bre-brew-surface > p');
+    p.replaceChildren(...nodes);
+    return p;
+  };
+  const br = () => document.createElement('br');
+  for (const [trig, type] of [['# ', 'heading'], ['> ', 'quote']]) {
+    brewTyped(host, ed, '<p>line1<br>line2</p>', 0, trig);
+    assert.deepEqual(ed.getJSON().blocks.map((b) => [b.type, b.data.html]), [[type, 'line1<br>line2']], trig);
+    for (const rest of ['text', '']) {
+      const p = fresh(trig + rest, br(), br());
+      fireAt(p, p.firstChild, trig);
+      assert.deepEqual(ed.getJSON().blocks.map((b) => b.type), [type], trig + rest + ' with trailing breaks');
+      assert.equal(host.querySelector('.bre-brew-surface > p'), null);
+    }
+    const p = fresh(br(), trig);
+    fireAt(p, p.lastChild, trig);
+    assert.equal(ed.getJSON().blocks[0].type, 'paragraph', trig + 'after a soft break');
+  }
+  ed.destroy();
+});
+
+test('BREW: shortcuts on a bare <div> line go through a <p>; one with several breaks stays text', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW' });
+  for (const [breaks, type] of [[0, 'bulleted_list'], [2, 'paragraph']]) {
+    ed.setJSON(doc([{ id: 'p', type: 'paragraph', data: { html: 'mid' } }]));
+    const surface = host.querySelector('.bre-brew-surface');
+    const d = document.createElement('div');
+    d.append('- ');
+    for (let i = 0; i < breaks; i++) d.append(document.createElement('br'));
+    surface.append(d);
+    surface.focus();
+    window.getSelection().collapse(d.firstChild, 2);
+    execLog.length = 0;
+    const ev = new window.Event('input', { bubbles: true }); ev.inputType = 'insertText'; ev.data = ' ';
+    d.dispatchEvent(ev);
+    assert.equal(ed.getJSON().blocks[1].type, type);
+    assert.equal(execLog.some(([c, v]) => c === 'formatBlock' && v === '<p>'), breaks === 0);
+  }
+  ed.destroy();
+});
+
+test('BREW: a failed upload in an empty editor puts the paragraph back', async () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BREW', uploadImage: async () => { throw new Error('no'); } });
+  const surface = host.querySelector('.bre-brew-surface');
+  ed.focus();
+  window.getSelection().collapse(surface.firstChild, 0);
+  const ev = new window.Event('paste', { bubbles: true, cancelable: true });
+  const file = new File(['x'], 'a.png', { type: 'image/png' });
+  ev.clipboardData = { getData: () => '', types: ['Files'], files: [file], items: [] };
+  surface.firstChild.dispatchEvent(ev);
+  await tick(50);
+  assert.equal(surface.querySelector('[data-bre-upload]'), null);
+  assert.equal(surface.children.length, 1);
+  assert.equal(surface.firstChild.nodeName, 'P');
+  assert.deepEqual(ed.getJSON().blocks, []);
   ed.destroy();
 });

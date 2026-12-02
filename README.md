@@ -288,8 +288,10 @@ Pass any of these as `uploadImage`.
 
 All modes expose the same methods:
 
+> `getJSON()` returns a shared object in every mode: repeat calls return the same object until the document changes, so treat it as read-only. Copy it (`structuredClone(editor.getJSON())`) before you modify it.
+
 ```js
-editor.getJSON()          // -> Document
+editor.getJSON()          // -> Document (read-only: repeat calls return the same object until an edit)
 editor.setJSON(doc)       // load a Document
 editor.getHTML()          // -> sanitized HTML string
 editor.setHTML(html)      // parse HTML and load it as blocks
@@ -415,6 +417,9 @@ editor.setJSON(doc);
 | `⌘K` / `Ctrl+K` | Link (prompts for URL) |
 | `⌘Z` / `Ctrl+Z` | Undo |
 | `⌘⇧Z` / `Ctrl+Shift+Z` | Redo |
+| `Tab` / `Shift+Tab` in a code block | Indent / outdent the line or selected lines. Press `Esc` first to Tab out of the block |
+
+**Markdown shortcuts** (BRE and BREW; turn off with `markdownShortcuts: false`). Typed at the start of a paragraph: `# ` … `###### ` heading, `- ` / `* ` / `+ ` bulleted list, `1. ` / `1) ` numbered list, `> ` quote, ` ``` ` code block, `---` divider. In BRE, `⌘Z` / `Ctrl+Z` brings back the typed text.
 
 Buttons shown in the floating toolbar are context-aware — only the marks supported by the current block type appear (e.g. headings show Bold + Italic only; paragraphs show all five).
 
@@ -440,6 +445,9 @@ Buttons shown in the floating toolbar are context-aware — only the marks suppo
 | `⌘U` / `Ctrl+U` | Underline |
 | `⌘Z` / `Ctrl+Z` | Undo |
 | `⌘⇧Z` / `Ctrl+Shift+Z` | Redo |
+| `Tab` / `Shift+Tab` in a code block | Indent / outdent; `Esc` then `Tab` leaves the block. Multi-line edits of up to 64 lines (and lines × block length up to 200,000 characters) stay on the browser's undo stack, one `⌘Z` per line. Larger ones are indented in one fast step that the browser's undo does not record |
+
+The Markdown shortcuts listed for BRE work in BREW too. There, Undo first reverts the block change and then brings back the typed text.
 
 ---
 
@@ -492,13 +500,13 @@ Measured on this repo's production build (minified, gzip level 9; see `npm run s
 
 | Artifact | Raw | Min + gzip |
 |---|---|---|
-| `dist/bre.esm.js` (DOMPurify + KaTeX external) | 70.4 kB | **18.9 kB** |
-| `dist/bre.umd.js` (core + bundled DOMPurify, no KaTeX) | 108.6 kB | **30.5 kB** |
-| `dist/bre.katex.umd.js` (lazy, UMD only) | 252.6 kB | **76.0 kB** |
-| `dist/bre.css` | 14.6 kB | 3.1 kB |
-| `dist/katex.css` (+ 20 woff2 fonts, ~296 kB total) | 21.1 kB | 3.3 kB |
+| `dist/bre.esm.js` (DOMPurify + KaTeX external) | 169.0 kB | **49.9 kB** |
+| `dist/bre.umd.js` (core + bundled DOMPurify, no KaTeX) | 202.1 kB | **60.3 kB** |
+| `dist/bre.katex.umd.js` (lazy, UMD only) | 258.6 kB | **76.0 kB** |
+| `dist/bre.css` | 8.9 kB | 2.2 kB |
+| `dist/katex.css` (+ 20 woff2 fonts, ~296 kB total) | 21.7 kB | 3.3 kB |
 
-Sourcemaps (`*.map`) are published alongside every JS file. `npm run size` enforces limits (ESM 32 kB, UMD core 45 kB, KaTeX 80 kB).
+A sourcemap is published for the ESM build. `npm run size` enforces limits (ESM 50 kB, UMD core 60.5 kB, KaTeX 80 kB).
 
 ---
 
@@ -556,6 +564,7 @@ Useful hooks: `.bre-block--{type}`, `[data-bre-selected]` (selected media/divide
 - No external requests by default (no CDN stylesheet, no web fonts). With ESM + `katex.css`, everything is served from your own origin. KaTeX fonts are `font-src` resources.
 - `katexCssUrl` and (UMD) `BRE_KATEX_URL` are opt-in; allow those origins in `style-src` / `script-src` if you use them.
 - The UMD core injects its CSS through a `<style>` element, so it needs `style-src 'unsafe-inline'` (or a nonce-based setup); prefer the ESM build with the extracted `bre.css` under a strict CSP.
+- Formulas: KaTeX positions glyphs with inline `style` attributes (scrubbed to a short allowlist of layout properties). Documents that contain formulas therefore need `style-src-attr 'unsafe-inline'` (or `style-src 'unsafe-inline'`) in every build, ESM included. Without it the editor still works, but formulas render misaligned.
 - Video embeds render sandboxed iframes limited to `embedAllowlist`; add those origins to `frame-src`.
 
 ---

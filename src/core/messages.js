@@ -2,6 +2,12 @@
  * UI strings for BRE. Every user-facing string goes through here so hosts can
  * localise via `options.messages` (partial override).
  */
+const IS_MAC = typeof navigator !== 'undefined'
+  && /Mac|iPhone|iPad|iPod/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || '');
+
+/** Modifier prefix for shortcut labels: "⌘" on Apple platforms, "Ctrl+" elsewhere. */
+export const MOD_LABEL = IS_MAC ? '⌘' : 'Ctrl+';
+
 export const DEFAULT_MESSAGES = {
   editorLabel: 'Rich text editor',
   placeholder: 'Type something, or press / for commands',
@@ -10,6 +16,7 @@ export const DEFAULT_MESSAGES = {
   listItem: 'List item',
   quote: 'Quote…',
   code: '// Code…',
+  codeTabHint: 'Tab indents. Press Escape, then Tab, to move on.',
   caption: 'Caption…',
   tableHeader: 'Header',
   tableCell: 'Cell',
@@ -46,7 +53,7 @@ export const DEFAULT_MESSAGES = {
   italic: 'Italic',
   underline: 'Underline',
   inlineCode: 'Inline code',
-  link: 'Link (Cmd+K)',
+  link: `Link (${MOD_LABEL}K)`,
   promptUrl: 'Enter URL:',
   promptFormula: 'Enter LaTeX formula (e.g. E = mc^2):',
   promptEditFormula: 'Edit LaTeX formula:',

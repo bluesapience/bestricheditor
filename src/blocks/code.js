@@ -27,6 +27,7 @@ blockRegistry.register('code', {
     code.setAttribute('data-bre-field', 'code');
     code.setAttribute('spellcheck', 'false');
     code.setAttribute('data-bre-placeholder', m.code);
+    if (m.codeTabHint) code.setAttribute('aria-description', m.codeTabHint);
     code.textContent = (block.data && block.data.code) || '';
 
     pre.appendChild(code);

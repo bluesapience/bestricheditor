@@ -5,6 +5,117 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-02
+
+### Fixed
+- **The editor no longer hangs on Markdown lines that start with `|` but aren't a table**, such as `| total | count`. This hit every mode through `setJSON` with a markdown block, typing in BREW's Markdown source, and pasting Markdown-looking text into BRE. The bug dates back to the first Markdown parser.
+- **BREW code blocks keep their line breaks.** Chrome stores a newline typed in a `<pre>` as `<br>`, which BREW's model dropped, so Enter in a code block lost the line break. Tab or Shift+Tab over several lines also merged them. `<br>` now reads as a newline, except Chrome's trailing placeholder `<br>`, so one Enter at the end is one newline. Tab maps positions through the `<br>`s without rewriting them, so the browser's undo history stays intact and Tab on an empty last line keeps the blank line above it. Indenting never inserts newlines. In BRE, indenting the last lines no longer adds a trailing newline in Chrome.
+- **Indenting many code lines no longer freezes the page.** Chrome takes about 1.3–1.6 s for 1,000 lines with one editing command per line, and about 15 s for 3,000. BRE now indents any multi-line selection in one step, which is still a single undo step. BREW uses one native step per line only while lines × block length stays at or under 200,000 characters (20 lines in a 5,000-line block: about 13 ms, against about 130 ms before). Above that it indents in one fast step that the browser's undo does not record.
+- **BREW Markdown shortcuts use the browser's editing commands**, so Undo and Redo revert them cleanly: first the block change, then the typed text. Before, Undo could delete text in the previous paragraph. Where Chrome can't convert cleanly, the shortcut doesn't fire and the typed text stays as written: a list or divider directly next to a list (Chrome merges the paragraph into the list and its text is lost), a paragraph containing an inline formula (Chrome nests the heading in the paragraph and strips the formula), and the line after a list when it has several soft line breaks (Chrome nests the block). A trigger typed after a soft line break stays text; at the start, a paragraph with soft line breaks converts whole. Converting those cases by direct DOM edits broke the browser's undo history, and a later Cmd+Z could delete text. Headings, quotes and code blocks next to lists still convert. The block below the paragraph is left untouched. Shortcuts also work on the line Chrome creates after leaving a list. A check after every conversion moves any block a browser left nested back to the top level. A shortcut typed into an empty document no longer loses its paragraph.
+- **An emptied BREW document keeps its last paragraph** and shows the placeholder on it (`data-bre-empty`, on the reading-start side in right-to-left text). Removing the paragraph stranded the browser's undo history, so Undo after clearing the document did nothing. `getHTML()` still returns `''` and `getJSON()` no blocks for a document the user emptied; a document loaded as one empty paragraph keeps that block and its id until it is edited. The placeholder also shows after clicking into an empty editor, and isn't copied onto the next line by Enter.
+- **BREW:** focusing an empty editor from code or with Tab gives the caret a paragraph, as a click does, and Backspace no longer removes the last empty block (an empty heading or quote becomes a paragraph; an empty code block stays), so typing, Undo and Redo don't leave a stray `<p></p>`.
+- **BREW Code button** on an empty paragraph puts the caret in the code block, and block buttons work in an empty editor.
+- **Markdown with long runs of unclosed `[`, `![`, `[a](`, `_` or `<u>`**, or a link target with thousands of spaces, parses in linear time; such lines took seconds. Emphasis nested more than 100 levels deep stays text instead of overflowing the stack.
+- **HTML import** reads formula attributes written in upper case.
+- **Shortcut labels** show `⌘` in Chrome on macOS, which reports its platform in lower case.
+- **BREW:** a failed image upload in an empty editor puts the paragraph back.
+- **BREW Markdown shortcuts follow the same rules as BRE:**
+  - They no longer fire during IME composition or on pasted text.
+  - Numbered lists start only from `1. ` or `1) `, so `12. ` stays text.
+- **BRE link dialog accepts `localhost:3000`, `example.com:8080` and similar.** The field was validated before the scheme was added.
+- **Escape, then Shift+Tab, leaves a code block.** Pressing Shift cleared the Escape release, so the line was outdented instead.
+- **Undo:**
+  - Typing straight after a paste, after Enter in a code block, or after a drag reorder is now its own undo step.
+- **Formula source:**
+  - LaTeX that contains `<` or `>` is now stored in `data-bre-latex-enc` (URI-encoded). All other LaTeX stays in plain `data-bre-latex`, exactly as earlier versions wrote it, so no stored value is reinterpreted.
+  - HTML saved by 0.6.1 or earlier whose `data-bre-latex` contains `<` or `>` (for example `a[i]>b`) is upgraded when loaded, so the formula survives. The upgrade runs inside the sanitizer on the parsed attribute, so every entity and quoting form is handled and other attributes are never touched.
+  - A formula element with an empty or missing source keeps its text. A malformed `data-bre-latex-enc` falls back to `data-bre-latex`.
+- **HTML import:**
+  - A paragraph that holds only an inline formula stays a paragraph.
+  - BREM's Markdown preview exports a line that is only `$x$` as a formula block, which is what that line means in Markdown.
+- **BREM `getHTML()`:**
+  - It no longer emits empty `<p></p>` pairs when an image or video shares its line with text, including when the image is inside bold or italic text.
+  - Repeat calls return the cached string; before, the whole document was serialised again each time (about 0.9 s at 5,000 blocks in jsdom).
+- **Markdown tables:** a row such as `| a-b | 3 |` is no longer taken for the separator row. Only rows made of dashes, colons and pipes count (`| --- | :--: |`, `|---+---|`, empty cells allowed), and the check is linear even on crafted near-miss lines.
+- **Markdown:** a line that is only a formula with leading spaces (`  $x^2$`) exports as a formula block.
+- **BREW** keeps a display-off formula block and a paragraph holding only an inline formula apart, so neither changes type on a round-trip.
+- **Formula HTML with an unpaired surrogate character** no longer makes `getHTML()`, paste or `setHTML()` throw.
+- **Link guessing:**
+  - Domains such as `docs.rs`, `obsidian.md` and `bun.sh` get `https://`, including with a capitalised first letter (`Docs.rs`).
+  - Names that end in a real TLD (`.md`, `.sh`, `.rs`, `.py`, `.zip`, `.mov`) count as files only when they have capitals past the first letter (`README.md`). So a lowercase `readme.md` or `setup.py` becomes `https://…`.
+  - A `mailto:` query may contain spaces (`a@b.com?subject=Hello world`).
+  - `name@example.com?subject=…` becomes `mailto:`.
+  - Out-of-range IPv4 addresses such as `999.1.1.1` are left as typed.
+  - A URL containing a line separator no longer throws.
+- **Formulas whose LaTeX contains `]>`, `-->` or `</style`** (for example `a[i]>b`) keep their source. DOMPurify dropped the `data-bre-latex` attribute for such values, so HTML round-trips turned them into paragraphs and BREW loaded them with empty LaTeX.
+- **Undo after Enter, paste, Tab or a block command** now undoes only what you typed afterwards. In 0.6.1, typing straight after Enter undid together with the split.
+- **A formatting key that changes nothing** (for example Ctrl+B with no selection, or Shift+Tab on an unindented line) no longer adds an empty undo step or clears redo.
+- **Link scheme guessing:**
+  - `localhost`, `localhost:3000` and IPv4 addresses get `http://`.
+  - Hosts with non-ASCII letters, such as `münchen.de`, get `https://`.
+  - Bare filenames (`file.txt`, `README.md`) and other schemes (`tel:`, `sms:`) are left as typed, so `tel:` is rejected as before instead of becoming `https://tel:…`.
+- **HTML import:**
+  - List items, table cells or paragraphs that carry formula attributes keep their content.
+  - Text or blocks inside `.bre-columns` but outside a column are no longer dropped.
+  - `data-bre-video-src` must be `http(s)`.
+- **Tab in code blocks:**
+  - Tab is no longer swallowed when the selection extends outside the block.
+  - After pressing Escape in one code block, Tab indents again once you move to another code block.
+- **BRE Markdown shortcuts:**
+  - They only fire on real typing: not during IME composition, not on synthetic input events, and not on the editor's own plain-text paste.
+  - Numbered lists start only from `1. ` or `1) `, because the model has no start number.
+- **BREW** keeps its larger bottom padding (the click target below the last line); 0.6.1's new surface padding had overridden it.
+- **Code indent** leaves blank lines blank when indenting several lines.
+
+### Added
+- `markdownShortcuts` option (BRE and BREW, default `true`). Set it to `false` to turn the typing shortcuts off.
+- Code fields have an `aria-description` (`messages.codeTabHint`) explaining that Tab indents and that Escape, then Tab, moves on. The README now lists the Markdown shortcuts and Tab / Escape behaviour.
+
+### Changed (since 0.6.0, for hosts upgrading)
+- **Size limits** (`npm run size`): ESM 50 kB, UMD core 60.5 kB.
+- **`getJSON()` returns a shared object in every mode.** BRE already did; BREW and BREM now do too. Repeat calls return the same object until the document changes. Treat it as read-only, and copy it (`structuredClone`) before modifying.
+- **Exported HTML:**
+  - Formula blocks are wrapped in `<div data-bre-type="formula" …>`, including inline ones (`displayMode: false`).
+  - BREM's inline math is wrapped in a `<span data-bre-type="formula" …>`.
+  - Video figures carry `data-bre-video-src`.
+- **The BREW writing surface has padding** (`--bre-pad`, default `10px`), so hosts that already padded it get extra space.
+- **Shortcut labels show `Ctrl+` off Apple platforms and `⌘` on them.** `messages.link` is now `Link (Ctrl+K)` or `Link (⌘K)`, and the BREW bold, italic and underline labels follow the same rule.
+- **New BRE tables start with empty cells** that show placeholders, instead of "Header 1 / Header 2". A table whose header row is left blank exports to Markdown as headerless.
+
+### Performance
+- The BRE Markdown-shortcut check exits before any DOM work unless the key and the paragraph's first character could complete a trigger.
+- HTML import skips the formula pass when the input has no `data-bre-` attributes.
+- The virtualized editor measures all blocks leaving the window before removing any, so a large jump forces one layout instead of one per block.
+- An undo snapshot keeps the previous redo stack alive only when it may be taken back: formatting, Tab and link checkpoints.
+- `setJSON()` in BREW and BREM releases the previous document straight away: BREW's model and `getJSON()` cache, BREM's render, HTML string and `getJSON()` cache. In BREW that's about 4 MB at 5,000 blocks that used to stay alive until the next `getJSON()`.
+- After a large scroll jump, the virtualized editor measures the blocks it rendered and re-picks the window if the height estimates moved, so the viewport is never left partly blank until the next scroll. It keeps the current window while it still covers the viewport with a few blocks to spare. This stops a loop, present since the virtualized renderer was added, in which the window flipped by one block every frame after scrolling stopped: a jittering scrollbar at 12–15% CPU. It happened in about 4% of scroll stops. Column sub-blocks leaving the window are released.
+- BREW multi-line Tab uses one native step per line only for up to 64 lines (Chrome costs about 0.3–0.5 ms per line even for short lines), so a few hundred short lines indent in about 3 ms instead of about 100 ms. Locating the caret in large code blocks no longer copies the DOM.
+- Dead write-only bookkeeping removed from BRE; one extra minifier pass.
+
+### Tests
+- The test environment now emulates the browser's `execCommand` for `insertText`, `delete`, `insertHTML` and `formatBlock`, and refuses nested calls as Chrome does, instead of always reporting it unsupported, so tests cover the path browsers take.
+
+## [0.6.1] - 2026-12-01
+
+### Added
+- **Markdown typing shortcuts in BRE and BREW.** At the start of a paragraph, `# ` … `###### `, `- ` / `* ` / `+ `, `1. `, `> `, ` ``` ` and `---` turn it into a heading, list, quote, code block or divider. Pasted text is not converted, and in BRE one Undo restores the literal text.
+- **Tab indents code** in BRE and BREW code blocks; Shift+Tab outdents, and also works on several selected lines. Press Escape first to Tab out of the block.
+
+### Fixed
+- **Virtualized BRE no longer goes blank on a backward jump.** Jumping up by more than the render window (scrollbar drag, Home, `scrollTo`, anchor links) threw `NotFoundError` from `insertBefore` and left no blocks rendered until the next scroll.
+- **`setHTML(getHTML())` keeps formulas, YouTube/Vimeo videos and columns.** Exported formulas carry `data-bre-type="formula"`, `data-bre-latex` and `data-bre-display`, and embedded videos carry `data-bre-video-src` on their `<figure>`. The importer reads these attributes and `.bre-columns`. BREW and BREM still flatten columns, by design.
+- **Inserting a table from the slash menu focuses the first cell.** BRE tables also start with empty cells that show placeholders, as in BREW, instead of literal "Header 1 / Header 2" text.
+- **Undo is finer-grained in BRE.** Bold, italic, underline, inline code and links are each their own undo step. Typing pauses longer than a second start a new step, and continuous typing gets a checkpoint every 5 seconds.
+- **Links without a scheme**, such as `example.com/path`, become `https://example.com/path` instead of a relative link, and `name@example.com` becomes `mailto:`.
+- **Shortcut labels** show `Ctrl+` on Windows and Linux, and `⌘` only on Apple platforms.
+- **BREW** has padding around its writing surface in the default theme.
+- **Duplicate block ids** passed to BRE `setJSON()` get fresh ids; the first occurrence keeps its id.
+- **BREM `getHTML()`** no longer wraps each image or video figure in empty `<p></p>` pairs.
+- **`getJSON()` returns the same object** on repeat calls in BREW and BREM, as it already did in BRE, until something changes.
+
+### Docs
+- CSP: documents that contain formulas need `style-src-attr 'unsafe-inline'` in every build, because KaTeX uses inline styles.
+
 ## [0.6.0] - 2026-11-24
 
 ### Added

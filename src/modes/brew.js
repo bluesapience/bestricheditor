@@ -15,12 +15,13 @@
 
 import { loadKaTeX, getKaTeX, ensureKaTeXStyles } from '../utils/katex-lazy.js';
 import { generateId } from '../utils/id.js';
-import { escapeHTML, caretAtEdge } from '../utils/dom.js';
-import { sanitizeHTML, sanitizeURL } from '../utils/sanitize.js';
+import { escapeHTML, caretAtEdge, indentCode, codeTextOf, MODIFIER_KEYS } from '../utils/dom.js';
+import { sanitizeHTML, sanitizeURL, normalizeLinkURL, latexAttrs, setLatex, readLatex } from '../utils/sanitize.js';
 import { blockRegistry } from '../core/blockRegistry.js';
 import { createDialogs } from '../ui/dialog.js';
 import { cleanBlock } from '../utils/docHygiene.js';
 import { EventEmitter } from '../core/events.js';
+import { MOD_LABEL } from '../core/messages.js';
 import { htmlToBlocks } from '../utils/htmlToBlocks.js';
 import { markdownToBlocks } from '../utils/markdown.js';
 import { blockToHTML, isSimpleInlineHTML } from '../utils/blocksToHTML.js';
@@ -54,9 +55,9 @@ export const DEFAULT_MESSAGES = {
   blockType: 'Block type',
   paragraph: 'Paragraph',
   headingN: 'Heading {n}',
-  bold: 'Bold (⌘B)',
-  italic: 'Italic (⌘I)',
-  underline: 'Underline (⌘U)',
+  bold: `Bold (${MOD_LABEL}B)`,
+  italic: `Italic (${MOD_LABEL}I)`,
+  underline: `Underline (${MOD_LABEL}U)`,
   bulletedList: 'Bulleted list',
   numberedList: 'Numbered list',
   quote: 'Quote',
@@ -201,6 +202,11 @@ function brewGetEmbedUrl(src, embedAllowlist) {
   }
 }
 
+/** Text of a code element, reading <br> as a newline (Chrome inserts <br> for "\n" in <pre>). */
+function codeText(el) {
+  return el.querySelector('br') ? codeTextOf(el) : (el.textContent || '');
+}
+
 function cloneBlock(b) {
   const data = b.data ? { ...b.data } : {};
   if (Array.isArray(data.rows)) data.rows = data.rows.map(r => (Array.isArray(r) ? r.slice() : r));
@@ -219,12 +225,18 @@ function inlineHTMLOf(el) {
     // Store inline formulas as `$latex$` spans, not their rendered KaTeX markup.
     src = el.cloneNode(true);
     for (const f of src.querySelectorAll('[data-bre-type="formula"]')) {
-      f.textContent = `$${f.getAttribute('data-bre-latex') || ''}$`;
+      const l = readLatex(f);
+      if (l != null) f.textContent = `$${l}$`;
     }
   }
   const h = src.innerHTML;
   return isSimpleInlineHTML(h) ? h : sanitizeHTML(h);
 }
+
+// Multi-line Tab in a BREW code block edits each line through execCommand (so the
+// browser's undo works) while lines × block length stays under this; each such
+// command costs the browser O(block length). Beyond it: one fast direct rewrite.
+const NATIVE_INDENT_BUDGET = 200000;
 
 // ── BREW editor factory ────────────────────────────────────────────────────────
 
@@ -236,6 +248,7 @@ export function createBrewEditor(container, options = {}) {
     onChange: null,
     embedAllowlist: DEFAULT_EMBED_ALLOWLIST,
     readOnly: false,
+    markdownShortcuts: true,
     ...options,
   };
   const messages = { ...DEFAULT_MESSAGES, ...(opts.messages || {}) };
@@ -272,6 +285,7 @@ export function createBrewEditor(container, options = {}) {
   });
 
   let _docMeta = { id: generateId(), version: 1, created: Date.now(), updated: Date.now() };
+  let _docCache = null; // getJSON() result: { meta, updated, src: Block[], doc }
 
   // ── Model cache ─────────────────────────────────────────────────────────────
   /** unit node -> { block, html, dirty, list } */
@@ -367,9 +381,8 @@ export function createBrewEditor(container, options = {}) {
   const tpl = document.createElement('template');
 
   function formulaSpanHTML(latex, displayMode, rendered) {
-    const l = escapeHTML(latex);
     const disp = displayMode === false ? ' data-bre-display="false"' : '';
-    return `<span data-bre-type="formula" data-bre-latex="${l}"${disp} contenteditable="false">${rendered != null ? rendered : escapeHTML('$' + latex + '$')}</span>`;
+    return `<span data-bre-type="formula" ${latexAttrs(latex)}${disp} contenteditable="false">${rendered != null ? rendered : escapeHTML('$' + latex + '$')}</span>`;
   }
 
   function renderKatex(latex, displayMode) {
@@ -405,7 +418,7 @@ export function createBrewEditor(container, options = {}) {
         return `<hr data-bre-type="divider" data-bre-id="${id}" data-bre-block-id="${id}">`;
       case 'formula': {
         const latex = d.latex || '';
-        return `<p data-bre-id="${id}" data-bre-block-id="${id}">${formulaSpanHTML(latex, d.displayMode, renderKatex(latex, d.displayMode))}</p>`;
+        return `<p data-bre-id="${id}" data-bre-block-id="${id}" data-bre-formula-block="">${formulaSpanHTML(latex, d.displayMode, renderKatex(latex, d.displayMode))}</p>`;
       }
       case 'table': {
         const rows = Array.isArray(d.rows) && d.rows.length ? d.rows : [['', ''], ['', '']];
@@ -570,7 +583,7 @@ export function createBrewEditor(container, options = {}) {
     if (!katex) return;
     for (const span of surface.querySelectorAll('[data-bre-type="formula"]')) {
       if (span.querySelector('.katex')) continue;
-      const latex = span.getAttribute('data-bre-latex') || '';
+      const latex = readLatex(span) ?? (span.textContent || '').trim().replace(/^\$+|\$+$/g, '');
       const isBlock = span.parentNode && span.parentNode.nodeName === 'P' &&
         (span.parentNode.textContent || '').trim() === (span.textContent || '').trim() &&
         span.getAttribute('data-bre-display') !== 'false';
@@ -583,6 +596,7 @@ export function createBrewEditor(container, options = {}) {
   }
 
   function afterLoad(flags) {
+    updateEmptyPlaceholder();
     if (!flags.formula) return;
     if (getKaTeX()) hydrateFormulas();
     else loadKaTeX().then(() => { if (!destroyed) hydrateFormulas(); });
@@ -612,10 +626,13 @@ export function createBrewEditor(container, options = {}) {
     switch (tag) {
       case 'P': {
         const formulaSpan = node.querySelector('[data-bre-type="formula"]');
-        if (formulaSpan && node.textContent.trim() === formulaSpan.textContent.trim()) {
+        // A formula block: the editor's own marker, or a sole display formula. A sole
+        // inline formula (data-bre-display="false") in an unmarked <p> is a paragraph.
+        if (formulaSpan && node.textContent.trim() === formulaSpan.textContent.trim() &&
+            (node.hasAttribute('data-bre-formula-block') || formulaSpan.getAttribute('data-bre-display') !== 'false')) {
           return {
             id, type: 'formula',
-            data: { latex: formulaSpan.getAttribute('data-bre-latex') || '', displayMode: formulaSpan.getAttribute('data-bre-display') !== 'false' },
+            data: { latex: readLatex(formulaSpan) || '', displayMode: formulaSpan.getAttribute('data-bre-display') !== 'false' },
           };
         }
         return { id, type: 'paragraph', data: { html: inlineHTMLOf(node) } };
@@ -624,7 +641,7 @@ export function createBrewEditor(container, options = {}) {
         return { id, type: 'quote', data: { html: inlineHTMLOf(node) } };
       case 'PRE': {
         const codeEl = node.querySelector('code');
-        const code = codeEl ? (codeEl.textContent || '') : (node.textContent || '');
+        const code = codeText(codeEl || node);
         let language = node.getAttribute('data-bre-lang') || '';
         if (!language && codeEl) {
           const m = /(?:^|\s)language-([\w-]+)/.exec(codeEl.getAttribute('class') || '');
@@ -843,6 +860,7 @@ export function createBrewEditor(container, options = {}) {
       newEl.setAttribute('data-bre-type', 'code');
       const codeEl = document.createElement('code');
       codeEl.textContent = plain;
+      if (!plain) codeEl.appendChild(document.createElement('br')); // else Chrome types outside it
       newEl.appendChild(codeEl);
     } else if (value === 'bulleted_list' || value === 'numbered_list') {
       const li = document.createElement('li');
@@ -862,7 +880,7 @@ export function createBrewEditor(container, options = {}) {
     const focusTarget = (value === 'bulleted_list' || value === 'numbered_list' || value === 'code') ? newEl.firstChild : newEl;
     if (focusTarget) {
       range.selectNodeContents(focusTarget);
-      range.collapse(false);
+      range.collapse(!plain);
       sel.removeAllRanges();
       sel.addRange(range);
     }
@@ -929,10 +947,10 @@ export function createBrewEditor(container, options = {}) {
       validate: (v) => {
         const bad = [];
         if (!v.text) bad.push('text');
-        if (!v.url || !sanitizeURL(v.url)) bad.push('url');
+        if (!v.url || !sanitizeURL(normalizeLinkURL(v.url))) bad.push('url');
         return bad;
       },
-      onSave: (v) => onSave({ text: v.text, url: sanitizeURL(v.url) }),
+      onSave: (v) => onSave({ text: v.text, url: sanitizeURL(normalizeLinkURL(v.url)) }),
       onRemove,
     });
   }
@@ -1234,6 +1252,7 @@ export function createBrewEditor(container, options = {}) {
     } catch (error) {
       if (destroyed) return;
       ph.remove();
+      seedEmptySurface(true); // the placeholder may have replaced the only paragraph
       scheduleChange();
       emitter.emit('error', { type: 'upload', error, file: first });
       announce(messages.uploadFailed);
@@ -1336,6 +1355,20 @@ export function createBrewEditor(container, options = {}) {
     appendParagraphAtEnd();
   }
 
+  /**
+   * Focusing an untouched empty document: give the caret a paragraph. Typing
+   * into the bare surface and wrapping the text afterwards left a stray empty
+   * <p> behind on native Undo + Redo.
+   */
+  function seedEmptySurface(force) {
+    if (readOnly || (edited && !force) || surface.firstChild) return;
+    const p = document.createElement('p');
+    p.appendChild(document.createElement('br'));
+    surface.appendChild(p);
+    if (document.activeElement === surface) placeCaret(p, false);
+    updateEmptyPlaceholder();
+  }
+
   function appendParagraphAtEnd() {
     // Direct DOM insert: execCommand('insertHTML') with the caret after a
     // non-editable block behaves differently across browsers (it can nest the
@@ -1344,6 +1377,7 @@ export function createBrewEditor(container, options = {}) {
     p.appendChild(document.createElement('br'));
     surface.appendChild(p);
     placeCaret(p, false);
+    updateEmptyPlaceholder();
     scheduleChange();
   }
 
@@ -1483,7 +1517,25 @@ export function createBrewEditor(container, options = {}) {
     scheduleChange();
   }
 
+  // Escape in a code block lets the next Tab move focus. Remembers which block,
+  // so moving the caret to another code block re-arms Tab-to-indent there.
+  let codeTabReleased = null;
   listen(surface, 'keydown', (e) => {
+    const composing = e.isComposing || e.keyCode === 229;
+    const pre = !readOnly && !composing && (e.key === 'Tab' || e.key === 'Escape')
+      ? (() => { const s = window.getSelection(); const n = s && s.anchorNode; const el = n && (n.nodeType === 1 ? n : n.parentElement); return el && el.closest('pre'); })()
+      : null;
+    if (pre && pre.parentNode === surface) {
+      if (e.key === 'Escape') { codeTabReleased = pre; return; }
+      const codeEl = pre.querySelector(':scope > code') || pre;
+      // indentCode declines when the selection leaves the block: let Tab through then.
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && codeTabReleased !== pre && indentCode(codeEl, e.shiftKey, NATIVE_INDENT_BUDGET)) {
+        e.preventDefault();
+        return;
+      }
+    }
+    // Shift/Ctrl/Alt/Meta pressed on their own (e.g. before Shift+Tab) keep the release.
+    if (e.key !== 'Escape' && !MODIFIER_KEYS.has(e.key)) codeTabReleased = null;
     // Arrow out of a table: ↓ from the last row / ↑ from the first row.
     const tcell = !readOnly && (e.key === 'ArrowDown' || e.key === 'ArrowUp') && !e.shiftKey && !e.altKey
       && e.target.closest ? e.target.closest('[data-bre-table-row]') : null;
@@ -1549,6 +1601,7 @@ export function createBrewEditor(container, options = {}) {
   });
 
   listen(surface, 'focusin', (e) => {
+    if (e.target === surface) seedEmptySurface();
     if (selectedBlockEl && e.target !== selectedBlockEl) clearBlockSelection();
   });
 
@@ -1564,13 +1617,13 @@ export function createBrewEditor(container, options = {}) {
       className: 'bre-brew-link-dialog',
       label: messages.formulaDialog,
       savedRange: null,
-      fields: [{ key: 'latex', placeholder: messages.formulaPlaceholder, value: formulaEl.getAttribute('data-bre-latex') || '' }],
+      fields: [{ key: 'latex', placeholder: messages.formulaPlaceholder, value: readLatex(formulaEl) || '' }],
       validate: (v) => (v.latex ? [] : ['latex']),
       onSave: ({ latex }) => {
         loadKaTeX().then(() => {
           if (destroyed) return;
           const rendered = renderKatex(latex, formulaEl.getAttribute('data-bre-display') !== 'false');
-          formulaEl.setAttribute('data-bre-latex', latex);
+          setLatex(formulaEl, latex);
           if (rendered != null) formulaEl.innerHTML = rendered; // sanitized by renderKatex
           else formulaEl.textContent = `$${latex}$`;
           scheduleChange();
@@ -1606,7 +1659,12 @@ export function createBrewEditor(container, options = {}) {
 
   // ── Paste ──────────────────────────────────────────────────────────────────
 
+  let pasting = false;
   listen(surface, 'paste', (e) => {
+    pasting = true;
+    try { onPaste(e); } finally { pasting = false; }
+  });
+  function onPaste(e) {
     e.preventDefault();
     if (readOnly || !e.clipboardData) return;
     const html = e.clipboardData.getData('text/html');
@@ -1625,21 +1683,27 @@ export function createBrewEditor(container, options = {}) {
       }
     }
     if (text) document.execCommand('insertText', false, text);
-  });
+  }
 
   // ── Input / empty-state ────────────────────────────────────────────────────
 
+  let edited = false; // the user has edited since the last load
+  let loadedBlank = null; // a lone empty paragraph that came from setJSON: content, until edited
+  let inShortcut = false; // our own execCommand edits while converting a Markdown shortcut
   listen(root, 'input', (e) => {
     if (!surface.contains(e.target)) return; // ignore dialog inputs
+    if (inShortcut) return; // nested input from the conversion: no empty-surface cleanup, no re-trigger
+    if (!edited) {
+      edited = true;
+      if (loadedBlank) { loadedBlank = null; _docCache = null; }
+    }
     resetUploadUndo(); // the user edited: the browser's undo owns history from here
-    // Keep the surface truly :empty when blank so the placeholder CSS can match.
-    if (surface.childNodes.length === 1) {
-      const n = surface.firstChild;
-      if (n.nodeType === 1 && (n.nodeName === 'P' || n.nodeName === 'DIV') &&
-          (!n.getAttribute('data-bre-type') || n.getAttribute('data-bre-type') === 'paragraph') &&
-          !(n.textContent || '') &&
-          (n.childElementCount === 0 || (n.childElementCount === 1 && n.firstElementChild.nodeName === 'BR'))) {
-        surface.replaceChildren();
+    // Chrome copies attributes onto the paragraph it creates on Enter (before or
+    // after the caret): a formula-block marker on a paragraph without a formula is stale.
+    const ab = getAnchorBlockEl();
+    for (const n of [ab, ab && ab.previousElementSibling]) {
+      if (n && n.hasAttribute && n.hasAttribute('data-bre-formula-block') && !n.querySelector('[data-bre-type="formula"]')) {
+        n.removeAttribute('data-bre-formula-block');
       }
     }
     // Caption typed inline: mirror it onto the figure attribute the serializer reads.
@@ -1649,8 +1713,170 @@ export function createBrewEditor(container, options = {}) {
       if (fig) fig.setAttribute('data-bre-caption', cap.textContent || '');
     }
     wrapBareText();
+    if (e.inputType === 'insertText' && !e.isComposing && !pasting && opts.markdownShortcuts !== false &&
+        (typeof e.data !== 'string' || !e.data || ' \u00a0`-'.indexOf(e.data[e.data.length - 1]) !== -1)) {
+      inShortcut = true;
+      try { applyMarkdownShortcut(); } finally { inShortcut = false; }
+    }
+    updateEmptyPlaceholder();
     scheduleChange();
   });
+
+  /**
+   * Markdown typing shortcuts at the start of a paragraph: "# "…"###### ",
+   * "- "/"* "/"+ ", "1. ", "> ", "```" and "---". Only fires when the caret is
+   * right after the trigger, so text typed mid-line is never converted.
+   */
+  /**
+   * The placeholder for an empty document. The lone empty paragraph is never
+   * removed (that would strand the browser's undo history); it shows the
+   * placeholder itself instead (`data-bre-empty`, styled in bre.base.css).
+   */
+  function updateEmptyPlaceholder() {
+    const only = surface.childNodes.length === 1 ? surface.firstChild : null;
+    const show = !!only && only.nodeType === 1 && /^(P|DIV|H[1-6]|BLOCKQUOTE)$/.test(only.nodeName) && isEmpty();
+    // Chrome copies the attribute onto the paragraph it splits off on Enter.
+    for (const n of surface.querySelectorAll(':scope > [data-bre-empty]')) if (n !== only) n.removeAttribute('data-bre-empty');
+    if (show) { if (!only.hasAttribute('data-bre-empty')) only.setAttribute('data-bre-empty', messages.placeholder); }
+    else if (only && only.nodeType === 1) only.removeAttribute('data-bre-empty');
+  }
+
+  // Backspace in a lone empty block: Chrome would remove it, and text typed after
+  // that leaves a stray empty <p> on Undo. A paragraph or code block stays; a
+  // heading or quote becomes a paragraph. Spaces and soft line breaks are deleted
+  // as usual. (Converting <pre><code> takes two native steps, and Undo between
+  // them shows an empty document.)
+  listen(surface, 'beforeinput', (e) => {
+    const only = surface.firstChild;
+    if (!/^delete.*Backward$/.test(e.inputType) || !only || only.nextSibling || surface.textContent
+      || surface.querySelectorAll('br').length > 1 || !isEmpty()) return;
+    if (/^(P|DIV)$/.test(only.nodeName) || only.querySelector('code')) e.preventDefault();
+    else if (/^(H[1-6]|BLOCKQUOTE|PRE)$/.test(only.nodeName) && document.execCommand('formatBlock', false, '<p>')) e.preventDefault();
+  });
+
+  function applyMarkdownShortcut() {
+    const sel = window.getSelection();
+    if (!sel || !sel.isCollapsed || !sel.anchorNode || sel.anchorNode.nodeType !== 3) return;
+    let blockEl = getAnchorBlockEl();
+    // <p>, or the bare <div> Chrome creates when Enter leaves a list.
+    if (!blockEl || blockEl.parentNode !== surface || !(blockEl.nodeName === 'P' || (blockEl.nodeName === 'DIV' && !blockEl.hasAttribute('data-bre-type')))) return;
+    const textNode = sel.anchorNode;
+    // The trigger must sit at the very start of the paragraph's first text node.
+    const first = document.createTreeWalker(blockEl, NodeFilter.SHOW_TEXT).nextNode();
+    if (first !== textNode) return;
+    const before = textNode.nodeValue.slice(0, sel.anchorOffset).replace(/\u00a0/g, ' ');
+    let type = null;
+    let m;
+    if (before === '```' && (blockEl.textContent || '') === '```') type = 'code';
+    else if (before === '---' && (blockEl.textContent || '') === '---') type = 'divider';
+    // Numbered lists only from "1. ": the model has no start number, so "12. " stays text.
+    else if ((m = /^(#{1,6}|[-*+]|1[.)]|>) $/.exec(before))) {
+      const p = m[1];
+      type = p[0] === '#' ? 'heading-' + p.length : p === '>' ? 'quote' : /\d/.test(p[0]) ? 'numbered_list' : 'bulleted_list';
+    }
+    if (!type) return;
+    const caretOff = sel.anchorOffset;
+    const isList = (n) => !!n && (n.nodeName === 'UL' || n.nodeName === 'OL');
+    // Conversions go through the browser's editing commands only, so its undo
+    // history stays coherent (Undo: first the block change, then the typed
+    // text). Where Chrome can't do that cleanly, the shortcut doesn't fire and
+    // the typed text stays as written: a paragraph holding an inline formula or
+    // other non-editable content (formatBlock nests it, insertHTML strips it),
+    // and a list/divider next to a list (Chrome merges the replaced range into
+    // the list and the paragraph's text is lost). Converting those by direct DOM
+    // edits corrupts the browser's undo history instead.
+    if (blockEl.querySelector('[contenteditable="false"], [data-bre-type="formula"]')) return;
+    if ((type === 'bulleted_list' || type === 'numbered_list' || type === 'divider') &&
+        (isList(blockEl.previousElementSibling) || isList(blockEl.nextElementSibling))) return;
+    // A trigger on a later line (after a soft line break) isn't at the paragraph's start.
+    const br = blockEl.querySelector('br');
+    if (br && br.compareDocumentPosition(textNode) & Node.DOCUMENT_POSITION_FOLLOWING) return;
+    // Chrome can't turn a bare <div> line with several soft breaks into one block.
+    if (blockEl.nodeName === 'DIV' && blockEl.querySelectorAll('br').length > 1) return;
+    const triggerText = textNode.nodeValue.slice(0, caretOff);
+    const trigger = document.createRange();
+    trigger.setStart(textNode, 0);
+    trigger.setEnd(textNode, caretOff);
+    sel.removeAllRanges();
+    sel.addRange(trigger);
+    if (!document.execCommand('delete')) {
+      // Editing commands unavailable (e.g. nested in another command): no conversion.
+      const back = document.createRange();
+      back.setStart(textNode, caretOff);
+      sel.removeAllRanges();
+      sel.addRange(back);
+      return;
+    }
+    let ok;
+    const isListType = type === 'bulleted_list' || type === 'numbered_list';
+    const tag = type === 'bulleted_list' ? 'ul' : type === 'numbered_list' ? 'ol'
+      : type === 'quote' ? 'blockquote' : type === 'code' ? 'pre' : 'h' + type.slice(8);
+    // With soft line breaks, formatBlock converts one line and nests it in the <p>.
+    if (type === 'divider' || isListType || blockEl.querySelectorAll('br').length > (blockEl.textContent ? 0 : 1)) {
+      // Replace the whole paragraph (insertUnorderedList would nest the list in the <p>).
+      // Chrome nests into a bare <div> line instead of replacing it: make it a <p> first.
+      if (blockEl.nodeName === 'DIV') {
+        sel.selectAllChildren(blockEl);
+        document.execCommand('formatBlock', false, '<p>');
+        blockEl = getAnchorBlockEl() || blockEl;
+      }
+      const inner = sanitizeHTML(blockEl.innerHTML).trim() || '<br>';
+      const markup = type === 'divider' ? '<hr data-bre-type="divider"><p><br></p>'
+        : isListType ? `<${tag}><li>${inner}</li></${tag}>` : `<${tag}>${inner}</${tag}>`;
+      const whole = document.createRange();
+      // Contents, not the node: a range ending after the node is moved by Chrome
+      // into the start of the next block, which the replace then damages.
+      whole.selectNodeContents(blockEl);
+      sel.removeAllRanges();
+      sel.addRange(whole);
+      ok = document.execCommand('insertHTML', false, markup);
+    } else {
+      ok = document.execCommand('formatBlock', false, `<${tag}>`);
+    }
+    if (!ok) {
+      // Block command unsupported: put the typed text back through the editor
+      // (so Undo stays coherent) and leave the paragraph as it was.
+      const r = document.createRange();
+      r.selectNodeContents(blockEl);
+      r.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(r);
+      document.execCommand('insertText', false, triggerText);
+      return;
+    }
+    liftNestedBlocks();
+    caretToBlockStart(sel);
+    updateToolbarState();
+  }
+
+  /** After a native conversion: put the caret at the start of the new block. */
+  function caretToBlockStart(sel) {
+    const b = getAnchorBlockEl();
+    if (!b) return;
+    const target = b.nodeName === 'PRE' ? (b.querySelector('code') || b) : b;
+    const r = document.createRange();
+    r.setStart(target, 0);
+    sel.removeAllRanges();
+    sel.addRange(r);
+  }
+
+  /**
+   * Safety net after a native conversion: a list, rule or paragraph that ended up
+   * inside a top-level list or paragraph (browser quirks) is moved back to the
+   * top level, splitting its container, so no content is hidden from the model.
+   */
+  function liftNestedBlocks() {
+    const stray = surface.querySelectorAll(':scope > ul > :not(li), :scope > ol > :not(li), :scope > p > ul, :scope > p > ol, :scope > p > hr, :scope > p > p');
+    for (const el of stray) {
+      const parent = el.parentNode;
+      if (!parent || parent.parentNode !== surface) continue;
+      const tail = parent.cloneNode(false);
+      while (el.nextSibling) tail.appendChild(el.nextSibling);
+      parent.after(el);
+      if (tail.childNodes.length) el.after(tail);
+      if (!parent.childNodes.length) parent.remove();
+    }
+  }
 
   /**
    * Browsers type into a bare text node when the surface is empty. Wrap it in a
@@ -1735,9 +1961,18 @@ export function createBrewEditor(container, options = {}) {
 
   // ── Public API ──────────────────────────────────────────────────────────────
 
+  // Repeat getJSON() calls return the same object until a block or the doc
+  // metadata changes (unchanged units keep their block objects across rebuilds).
   function getDoc() {
     buildModel();
-    return { ..._docMeta, blocks: _blocks.map(cloneBlock) };
+    const c = _docCache;
+    if (c && c.meta === _docMeta && c.updated === _docMeta.updated && c.src.length === _blocks.length
+      && c.src.every((b, i) => b === _blocks[i])) return c.doc;
+    // A document emptied by the user keeps one empty paragraph in the DOM (for
+    // the browser's undo), but reads as empty, like a cleared editor always did.
+    const doc = { ..._docMeta, blocks: isBlank() ? [] : _blocks.map(cloneBlock) };
+    _docCache = { meta: _docMeta, updated: _docMeta.updated, src: _blocks, doc };
+    return doc;
   }
 
   /** Returns the document. Cheap on repeat calls: only changed units are re-read. */
@@ -1754,6 +1989,9 @@ export function createBrewEditor(container, options = {}) {
     resetUploadUndo();
     clearTimeout(changeTimer);
     changeTimer = null;
+    _docCache = null; // don't keep the previous document alive until the next getJSON()
+    _units = [];
+    _blocks = [];
     _docMeta = {
       id: doc.id || _docMeta.id,
       version: Number(doc.version) || 1,
@@ -1798,14 +2036,33 @@ export function createBrewEditor(container, options = {}) {
       }
     }
     surface.replaceChildren(frag);
+    edited = false;
+    loadedBlank = null;
+    if (isBlank()) loadedBlank = surface.firstChild;
     observer.takeRecords(); // our own render isn't a user edit
     modelDirty = true;
     applyIslandsReadOnly();
     afterLoad(flags);
+    if (document.activeElement === surface) seedEmptySurface();
     updateToolbarState();
   }
 
+  /**
+   * Nothing, or one empty paragraph: what an emptied document looks like (the
+   * same condition under which earlier versions removed that paragraph). An
+   * empty heading or list item the user just created is content, not blank.
+   */
+  function isBlank() {
+    const n = surface.firstChild;
+    if (!n) return true;
+    if (n === loadedBlank) return false; // loaded that way, untouched: keep the block and its id
+    if (surface.childNodes.length > 1 || n.nodeType !== 1 || !(n.nodeName === 'P' || n.nodeName === 'DIV')) return false;
+    const t = n.getAttribute('data-bre-type');
+    return (!t || t === 'paragraph') && !n.hasAttribute('data-bre-formula-block') && isEmpty();
+  }
+
   function getHTML() {
+    if (isBlank()) return '';
     buildModel();
     const parts = [];
     let open = null;

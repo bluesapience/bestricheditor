@@ -28,7 +28,7 @@ function katexVariant(kind) {
   };
 }
 
-const minify = () => terser({ ecma: 2020, compress: { passes: 2 }, format: { comments: false } });
+const minify = () => terser({ ecma: 2020, compress: { passes: 3 }, format: { comments: false } });
 const externalEsm = ['dompurify', 'katex'];
 
 const prodConfigs = [
