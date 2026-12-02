@@ -64,6 +64,18 @@
   pointer-events: none;
   user-select: none;
 }
+/* BREW: an empty document keeps one empty paragraph (removing it would break the
+   browser's undo); it carries the placeholder. Floated with no height so the
+   caret stays at the start of the line. */
+.bre-brew-surface > [data-bre-empty]::before {
+  content: attr(data-bre-empty);
+  float: left;
+  float: inline-start;
+  height: 0;
+  opacity: 0.5;
+  pointer-events: none;
+  user-select: none;
+}
 
 /* Paragraph hint only while focused; the editor-empty placeholder always shows. */
 .bre-paragraph:empty:not(:focus):not([data-bre-ph])::before {

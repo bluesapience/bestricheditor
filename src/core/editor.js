@@ -23,6 +23,7 @@ import {
   setCursorOffset,
   indentCode,
   getCursorOffset,
+  MODIFIER_KEYS,
 } from '../utils/dom.js';
 import { sanitizeHTML, sanitizeURL, normalizeLinkURL } from '../utils/sanitize.js';
 import { imageFiles, pastedImages, splitFirst, uploadOne, pickImageFiles, trackFileDrag } from '../utils/imageUpload.js';
@@ -124,6 +125,7 @@ export function createEditor(container, options = {}) {
     virtualizeThreshold: DEFAULT_VIRTUALIZE_THRESHOLD,
     readOnly: false,
     dir: undefined,
+    markdownShortcuts: true,
     ...options,
   };
   const messages = resolveMessages(opts.messages);
@@ -218,19 +220,19 @@ export function createEditor(container, options = {}) {
     onHandleClick: ({ blockId, anchorRect }) => openBlockMenu(blockId, anchorRect),
     isReadOnly: () => readOnly,
     onMove({ from, to }) {
+      endTypingBurst();
       announce(fmt(messages.blockMoved, { n: to + 1, total: state.getBlocks().length }));
       notifyChange();
     },
   });
   const inlineToolbar = createInlineToolbar(root, {
     handleLinkInsert, messages, isReadOnly: () => readOnly,
-    beforeFormat: undoCheckpoint, afterFormat: finishCheckpoint,
+    beforeFormat: () => undoCheckpoint(true), afterFormat: finishCheckpoint,
   });
 
   ensurePastePipeline();
 
   // ── Change notification (debounced; sanitizes lazily first) ────────────────
-  const unsafe = new Set(); // (legacy bookkeeping) block ids whose html field was stored raw
 
   // Output guarantee: everything handed to the host (getJSON(), onChange/'change'
   // payloads, getHTML()) has sanitized `html`. Blocks are immutable, so we remember
@@ -264,7 +266,6 @@ export function createEditor(container, options = {}) {
   }
 
   function flushUnsafe() {
-    unsafe.clear();
     const blocks = state.getBlocks();
     let next = null;
     for (let i = 0; i < blocks.length; i++) {
@@ -311,9 +312,10 @@ export function createEditor(container, options = {}) {
     snapshotTimer = setTimeout(endTypingBurst, TYPING_PAUSE);
   }
   /** Formatting commands are their own undo step: close the typing burst and snapshot. */
-  function undoCheckpoint() {
+  /** @param {boolean} [discardable] pair with finishCheckpoint() (formatting, Tab, link). */
+  function undoCheckpoint(discardable) {
     endTypingBurst();
-    state.saveUndoSnapshot();
+    state.saveUndoSnapshot(discardable);
   }
   /** After a checkpointed command: drop the checkpoint if nothing changed; typing after it is a new step. */
   function finishCheckpoint() {
@@ -824,7 +826,6 @@ export function createEditor(container, options = {}) {
     let fieldValue = textContent;
     if (isHtmlField) {
       fieldValue = fieldEl.innerHTML;
-      if (fieldValue.indexOf('<') !== -1) unsafe.add(blockId);
     }
 
     const { block, context } = state.findBlockAnywhere(blockId);
@@ -841,7 +842,7 @@ export function createEditor(container, options = {}) {
 
     if (placeholderEl || isEmptyDoc()) updatePlaceholder();
 
-    if (fieldName === 'html' && block.type === 'paragraph' && applyMarkdownShortcut(e, fieldEl, blockId)) {
+    if (fieldName === 'html' && block.type === 'paragraph' && applyMarkdownShortcut(e, fieldEl, blockId, textContent)) {
       notifyChange();
       return;
     }
@@ -1049,12 +1050,12 @@ export function createEditor(container, options = {}) {
     // Tab indents code. Escape first releases it, so keyboard users can still Tab out.
     if (e.key === 'Escape' && fieldEl.getAttribute('data-bre-field') === 'code') { codeTabReleased = true; return; }
     if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey && fieldEl.getAttribute('data-bre-field') === 'code' && !codeTabReleased) {
-      undoCheckpoint();
-      const handled = indentCode(fieldEl, e.shiftKey);
+      undoCheckpoint(true);
+      const handled = indentCode(fieldEl, e.shiftKey); // BRE has its own undo: multi-line is one rewrite
       finishCheckpoint();
       if (handled) { e.preventDefault(); return; }
     }
-    codeTabReleased = false;
+    if (!MODIFIER_KEYS.has(e.key)) codeTabReleased = false;
 
     if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
       e.preventDefault();
@@ -1092,9 +1093,13 @@ export function createEditor(container, options = {}) {
   // trigger. Undo restores the literal text.
   // Numbered lists only from "1. ": the model has no start number, so "12. " stays text.
   const MD_PREFIX = /^(#{1,6}|[-*+]|1[.)]|&gt;)(?: |&nbsp;|\u00a0)/;
-  function applyMarkdownShortcut(e, fieldEl, blockId) {
-    if (e.inputType !== 'insertText' || e.isComposing || pasting) return false;
-    const text = fieldEl.textContent.replace(/\u00a0/g, ' ');
+  function applyMarkdownShortcut(e, fieldEl, blockId, rawText) {
+    if (opts.markdownShortcuts === false || e.inputType !== 'insertText' || e.isComposing || pasting) return false;
+    // Cheap exits before any DOM work: the key must complete a trigger (space,
+    // backtick or dash) and the paragraph must start like one.
+    if (typeof e.data === 'string' && e.data && ' \u00a0`-'.indexOf(e.data[e.data.length - 1]) === -1) return false;
+    if (!rawText || '#-*+1>`'.indexOf(rawText[0]) === -1) return false;
+    const text = rawText.replace(/\u00a0/g, ' ');
     const caret = getCursorOffset(fieldEl);
     let next = null;
     let after = null; // extra block inserted after (divider)
@@ -1146,6 +1151,7 @@ export function createEditor(container, options = {}) {
     const fieldName = fieldEl.getAttribute('data-bre-field');
     if (fieldName === 'code') {
       document.execCommand('insertText', false, '\n');
+      endTypingBurst(); // the input above joined the burst; typing after Enter is a new step
       return;
     }
     if (fieldName !== 'html') {
@@ -1245,7 +1251,6 @@ export function createEditor(container, options = {}) {
       if (hasInline(prevBlock) && hasInline(block)) {
         const prevHTML = inlineHTMLOf(prevBlock);
         const merged = { ...prevBlock, data: { ...prevBlock.data, html: prevHTML + inlineHTMLOf(block) } };
-      markUnsafeIfMarkup(merged);
         const next = colBlocks.map((b, i) => (i === indexInCol - 1 ? merged : b)).filter((_, i) => i !== indexInCol);
         state.updateColumnBlock(columnsBlockId, colIndex, next);
         renderer.updateBlock(state.getBlock(columnsBlockId));
@@ -1298,7 +1303,6 @@ export function createEditor(container, options = {}) {
     if (hasInline(prevBlock) && hasInline(block)) {
       const prevHTML = inlineHTMLOf(prevBlock);
       const merged = { ...prevBlock, data: { ...prevBlock.data, html: prevHTML + inlineHTMLOf(block) } };
-      markUnsafeIfMarkup(merged);
       state.replaceBlock(prevBlock.id, merged);
       state.removeBlock(block.id);
       renderer.removeBlock(block.id);
@@ -1392,7 +1396,7 @@ export function createEditor(container, options = {}) {
     // Prompting steals the selection: remember it.
     const sel = window.getSelection();
     const saved = sel && sel.rangeCount ? sel.getRangeAt(0).cloneRange() : null;
-    const url = await ask(messages.promptUrl, '', { savedRange: saved, validate: urlValidator(false) });
+    const url = await ask(messages.promptUrl, '', { savedRange: saved, validate: (v) => (v.v && sanitizeURL(normalizeLinkURL(v.v)) ? [] : ['v']) });
     if (!url) return;
     const safe = sanitizeURL(normalizeLinkURL(url));
     if (!safe) { reportInvalidUrl(); return; }
@@ -1402,7 +1406,7 @@ export function createEditor(container, options = {}) {
       s.removeAllRanges();
       s.addRange(saved);
     }
-    undoCheckpoint();
+    undoCheckpoint(true);
     document.execCommand('createLink', false, safe);
     const s2 = window.getSelection();
     if (s2 && s2.rangeCount > 0) {
@@ -1454,7 +1458,7 @@ export function createEditor(container, options = {}) {
   let pasting = false; // the editor's own insertText during paste must not trigger Markdown shortcuts
   function handlePaste(e) {
     pasting = true;
-    try { handlePasteInner(e); } finally { pasting = false; }
+    try { handlePasteInner(e); } finally { pasting = false; endTypingBurst(); }
   }
   function handlePasteInner(e) {
     if (readOnly) return;
@@ -1725,10 +1729,6 @@ export function createEditor(container, options = {}) {
   }
 
   // ── Diff render (identity based thanks to structural sharing) ──────────────
-  function markUnsafeIfMarkup(b) {
-    if (b && b.data && typeof b.data.html === 'string' && b.data.html.indexOf('<') !== -1) unsafe.add(b.id);
-  }
-
   function diffRender(oldBlocks, newBlocks) {
     let sameStructure = oldBlocks.length === newBlocks.length;
     if (sameStructure) {
@@ -1741,15 +1741,12 @@ export function createEditor(container, options = {}) {
       for (let i = 0; i < newBlocks.length; i++) {
         if (oldBlocks[i] !== newBlocks[i]) {
           renderer.updateBlock(newBlocks[i]);
-          markUnsafeIfMarkup(newBlocks[i]);
           if (!firstChanged) firstChanged = newBlocks[i];
         }
       }
       if (firstChanged) focusBlockEnd(firstChanged.id);
     } else {
       // Raw browser html restored by undo/redo must be re-sanitized lazily.
-      const oldSet = new Set(oldBlocks);
-      for (const b of newBlocks) if (!oldSet.has(b)) markUnsafeIfMarkup(b);
       refreshAll();
       // Keep keyboard focus inside the editor so repeated Cmd+Z keeps working.
       const i = firstDifference(oldBlocks, newBlocks);
@@ -1845,7 +1842,6 @@ export function createEditor(container, options = {}) {
       return;
     }
     fireChange.cancel();
-    unsafe.clear();
     state.setDoc(normalizeDoc(doc));
     rerenderAll();
   }
@@ -1962,7 +1958,6 @@ export function createEditor(container, options = {}) {
     drag.destroy();
     renderer.destroy();
     emitter.clear();
-    unsafe.clear();
     root.remove();
   }
 

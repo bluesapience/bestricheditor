@@ -95,13 +95,13 @@
     {
       "name": "ESM entry (min+gz)",
       "path": "dist/bre.esm.js",
-      "limit": "48 kB",
+      "limit": "50 kB",
       "gzip": true
     },
     {
       "name": "UMD core (min+gz, no formulas)",
       "path": "dist/bre.umd.js",
-      "limit": "59 kB",
+      "limit": "60.5 kB",
       "gzip": true
     },
     {

@@ -170,6 +170,8 @@ export interface EditorOptionsBase {
    */
   prompt?: (message: string, defaultValue: string) => string | null | Promise<string | null>;
   readOnly?: boolean;
+  /** Markdown typing shortcuts (`# `, `- `, `1. `, `> `, ``` ``` ```, `---`) at the start of a paragraph. BRE and BREW. Default `true`. */
+  markdownShortcuts?: boolean;
   placeholder?: string;
   /**
    * Enables image upload (BRE, BREW and BREM): called for dropped, pasted and picked images, one image per

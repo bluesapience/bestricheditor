@@ -49,10 +49,16 @@ function cleanStyle(str) {
 // DOMPurify permits them on media tags by default, which would smuggle inline payloads.
 const URI_ATTRS = new Set(['src', 'href', 'xlink:href', 'poster', 'action', 'formaction', 'background', 'data', 'ping']);
 const DATA_URI = /^[\s\u0000-\u001f]*data:/i;
-function blockDataUris(_node, ev) {
+function attrHook(node, ev) {
   const name = (ev.attrName || '').toLowerCase();
   if (URI_ATTRS.has(name) && DATA_URI.test(ev.attrValue)) ev.keepAttr = false;
   else if (name === 'srcset' && /(^|[\s,])data:/i.test(ev.attrValue)) ev.keepAttr = false;
+  else if (name === 'data-bre-latex' && /[<>]/.test(ev.attrValue)) {
+    // Legacy formula source with < or >: DOMPurify would drop it (`]>`, `-->`…).
+    // Runs before that check, on the parsed value, so every entity form is covered.
+    node.setAttribute('data-bre-latex-enc', encodeLatex(ev.attrValue));
+    ev.keepAttr = false;
+  }
 }
 
 function isSafeIframeSrc(src) {
@@ -100,7 +106,7 @@ function runSanitize(html, { allowKaTeX = false, allowMedia = false, allowButton
   // one exception — it needs style for layout — and is scrubbed by a hook below.
   if (!allowKaTeX && !allowMedia) {
     // id/name are dropped: they let content clobber window/document globals (DOM clobbering).
-    DOMPurify.addHook('uponSanitizeAttribute', blockDataUris);
+    DOMPurify.addHook('uponSanitizeAttribute', attrHook);
     try {
       return DOMPurify.sanitize(html, { USE_PROFILES: { html: true }, FORBID_ATTR: ['style', 'id', 'name'], FORBID_TAGS: forbidTags, ...extra });
     } finally {
@@ -134,7 +140,7 @@ function runSanitize(html, { allowKaTeX = false, allowMedia = false, allowButton
   };
 
   DOMPurify.addHook('afterSanitizeAttributes', hook);
-  DOMPurify.addHook('uponSanitizeAttribute', blockDataUris);
+  DOMPurify.addHook('uponSanitizeAttribute', attrHook);
 
   let result;
   try {
@@ -158,26 +164,51 @@ function runSanitize(html, { allowKaTeX = false, allowMedia = false, allowButton
 }
 
 /**
- * `data-bre-latex` encoding. DOMPurify drops any attribute whose value contains
- * `]>`, `-->` or `</style|title|textarea`, which ordinary LaTeX can (`a[i]>b`).
- * `%`, `<` and `>` are percent-encoded so the source always survives; other
- * characters stay readable. Values written before 0.6.2 decode unchanged unless
- * they literally contain `%25`, `%3C` or `%3E`.
+ * Formula source attributes.
+ *
+ * DOMPurify drops any attribute whose value contains `]>`, `-->` or
+ * `</style|title|textarea`, which ordinary LaTeX can (`a[i]>b`). So:
+ *  - LaTeX without `<` or `>` is written to `data-bre-latex` verbatim, exactly
+ *    as every earlier version wrote it (no decoding, nothing can be misread);
+ *  - LaTeX containing `<` or `>` goes to `data-bre-latex-enc`, URI-encoded.
+ * Older stored HTML (0.6.1 and earlier) has `<`/`>` LaTeX in `data-bre-latex`:
+ * the sanitizer's attribute hook moves such values to the encoded attribute
+ * before DOMPurify's own value check would drop them.
  */
-export function encodeLatexAttr(latex) {
-  return String(latex).replace(/[%<>]/g, (c) => (c === '%' ? '%25' : c === '<' ? '%3C' : '%3E'));
+function escAttr(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
-export function decodeLatexAttr(value) {
-  if (value == null) return null;
-  return String(value).replace(/%(25|3C|3E)/gi, (_, h) => ({ '25': '%', '3C': '<', '3E': '>' })[h.toUpperCase()]);
+/** Attribute markup (no leading space) carrying `latex`. */
+export function latexAttrs(latex) {
+  const s = String(latex ?? '');
+  return /[<>]/.test(s) ? `data-bre-latex-enc="${encodeLatex(s)}"` : `data-bre-latex="${escAttr(s)}"`;
 }
-/** The LaTeX source of a formula element, or null when it has none. */
+/** encodeURIComponent that can't throw: lone surrogates become U+FFFD. */
+function encodeLatex(s) {
+  return encodeURIComponent(s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD'));
+}
+/** Set the source attribute on a live element (removing the other form). */
+export function setLatex(el, latex) {
+  const s = String(latex ?? '');
+  const enc = /[<>]/.test(s);
+  el.removeAttribute(enc ? 'data-bre-latex' : 'data-bre-latex-enc');
+  el.setAttribute(enc ? 'data-bre-latex-enc' : 'data-bre-latex', enc ? encodeLatex(s) : s);
+}
+/** The LaTeX source of a formula element, or null when it carries none. */
 export function readLatex(el) {
-  return decodeLatexAttr(el.getAttribute('data-bre-latex'));
+  const enc = el.getAttribute('data-bre-latex-enc');
+  if (enc) {
+    try { return decodeURIComponent(enc); } catch { /* malformed: use the plain form */ }
+  }
+  const raw = el.getAttribute('data-bre-latex');
+  return raw ? raw : null;
 }
-
 // Typed "name.ext" with nothing after it is a file, not a host.
-const FILE_EXT = /\.(?:txt|md|markdown|pdf|html?|xml|json|ya?ml|csv|tsv|m?js|cjs|ts|jsx|tsx|css|scss|py|rb|php|java|c|cpp|h|go|rs|sh|zip|gz|tar|png|jpe?g|gif|webp|svg|ico|bmp|mp3|mp4|wav|ogg|webm|mov|docx?|xlsx?|pptx?|odt|rtf|log|ini|cfg|toml|lock)$/i;
+const FILE_EXT = /\.(?:txt|markdown|pdf|html?|xml|json|ya?ml|csv|tsv|m?js|cjs|ts|jsx|tsx|css|scss|rb|php|java|cpp|go|gz|tar|png|jpe?g|gif|webp|svg|ico|bmp|mp3|mp4|wav|ogg|webm|docx?|xlsx?|pptx?|odt|rtf|log|ini|cfg|toml|lock)$/i;
+// Extensions that are also real TLDs (docs.rs, obsidian.md, bun.sh): a file only
+// when the name has capitals past the first letter (README.md, MyApp.py); a
+// capitalised first letter alone (mobile auto-capitalisation: Docs.rs) is a domain.
+const AMBIGUOUS_EXT = /\.(?:md|sh|rs|py|zip|mov)$/i;
 const DOMAIN = /^(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}$/u;
 
 /**
@@ -192,17 +223,19 @@ const DOMAIN = /^(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}$/u;
 export function normalizeLinkURL(url) {
   if (typeof url !== 'string') return '';
   const t = url.trim();
-  if (!t || /^[/#?.]/.test(t)) return t;
+  // Control characters and line/paragraph separators: not a typed host; leave it to sanitizeURL.
+  if (!t || /^[/#?.]/.test(t) || /[\u0000-\u001f\u007f\u2028\u2029]/.test(t)) return t;
   const cut = t.search(/[/?#]/);
   const host = cut === -1 ? t : t.slice(0, cut);
   const rest = cut === -1 ? '' : t.slice(cut);
   const portMatch = /^(.*?)(:\d{1,5})?$/.exec(host);
   const name = portMatch[1];
-  if (/^(?:localhost|(?:\d{1,3}\.){3}\d{1,3})$/i.test(name)) return 'http://' + t;
+  if (/^localhost$/i.test(name) || (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(name) && name.split('.').every((o) => +o <= 255))) return 'http://' + t;
   if (/^[a-z][a-z0-9+.-]*:/i.test(t) && !(portMatch[2] && DOMAIN.test(name))) return t; // a real scheme
-  if (/^[^\s@/:]+@(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}$/u.test(t)) return 'mailto:' + t;
+  if (/^[^\s@/:?#]+@(?:[\p{L}\p{N}-]+\.)+\p{L}{2,}(?:\?[^#]*)?$/u.test(t)) return 'mailto:' + t;
   if (DOMAIN.test(name)) {
-    if (!portMatch[2] && !rest.startsWith('/') && !/^www\./i.test(name) && FILE_EXT.test(name)) return t;
+    if (!portMatch[2] && !rest.startsWith('/') && !/^www\./i.test(name) &&
+      (FILE_EXT.test(name) || (AMBIGUOUS_EXT.test(name) && /[A-Z]/.test(name.slice(1))))) return t;
     return 'https://' + t;
   }
   return t;

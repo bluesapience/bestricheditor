@@ -5,7 +5,7 @@
  * inline html is then read from already-clean nodes (no per-block re-sanitize).
  */
 import { generateId } from './id.js';
-import { sanitizeURL, sanitizeToFragment, decodeLatexAttr, readLatex } from './sanitize.js';
+import { sanitizeURL, sanitizeToFragment, readLatex, setLatex } from './sanitize.js';
 import { blockRegistry } from '../core/blockRegistry.js';
 
 const BLOCK_SELECTOR =
@@ -32,7 +32,7 @@ export function htmlToBlocks(html) {
 
   // Same policy as everywhere else (no style/id/name/data: URIs/form controls).
   const frag = sanitizeToFragment(html);
-  normalizeFormulas(frag);
+  if (/data-bre-/i.test(html)) normalizeFormulas(frag);
 
   const blocks = [];
   walkChildren(frag, blocks);
@@ -48,15 +48,13 @@ const FORMULA_SEL = '[data-bre-type="formula"]';
  */
 function normalizeFormulas(root) {
   for (const el of Array.from(root.querySelectorAll(FORMULA_SEL))) {
-    const raw = el.getAttribute('data-bre-latex');
+    const latex = readLatex(el);
     const tag = el.tagName;
     // Only the carriers the editor writes (span/div, and BREM's <code> fallback)
-    // are formulas. On anything else (li, td, p, h1…) the attributes are dropped
-    // and the element keeps its own content.
-    if (raw == null || (tag !== 'SPAN' && tag !== 'DIV' && tag !== 'CODE')) {
-      el.removeAttribute('data-bre-type');
-      el.removeAttribute('data-bre-latex');
-      el.removeAttribute('data-bre-display');
+    // with a non-empty source are formulas. Anything else (li, td, p, h1…, or an
+    // empty source) just loses the attributes and keeps its own content.
+    if (latex == null || (tag !== 'SPAN' && tag !== 'DIV' && tag !== 'CODE')) {
+      for (const n of ['data-bre-type', 'data-bre-latex', 'data-bre-latex-enc', 'data-bre-display']) el.removeAttribute(n);
       continue;
     }
     const inline = el.getAttribute('data-bre-display') === 'false';
@@ -68,9 +66,9 @@ function normalizeFormulas(root) {
       for (const a of Array.from(el.attributes)) el.removeAttribute(a.name);
     }
     out.setAttribute('data-bre-type', 'formula');
-    out.setAttribute('data-bre-latex', raw); // stays encoded, as stored in block html
+    setLatex(out, latex);
     if (inline) out.setAttribute('data-bre-display', 'false');
-    out.textContent = `$${decodeLatexAttr(raw)}$`;
+    out.textContent = `$${latex}$`;
   }
 }
 
@@ -240,7 +238,7 @@ function processBlockNode(node, tag, blocks) {
   switch (tag) {
     case 'P': {
       const f = soleFormula(node);
-      if (f) {
+      if (f && f.getAttribute('data-bre-display') !== 'false') {
         blocks.push(formulaBlock(f));
       } else if (node.textContent.trim()) {
         blocks.push(makeBlock('paragraph', { html: node.innerHTML.trim() }));

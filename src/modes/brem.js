@@ -173,6 +173,8 @@ export function createBremEditor(container, options = {}) {
 
   function loadMarkdown(md) {
     markdown = md;
+    renderCache = null; // don't keep the previous document's render alive
+    _docCache = null;
     textarea.value = md;
     clearTimeout(changeTimer); // programmatic loads must not emit a stale change
     changeTimer = null;
@@ -432,10 +434,15 @@ export function createBremEditor(container, options = {}) {
 
   function getHTML() {
     if (!markdown.trim()) return '';
-    // Serialising already-sanitized DOM (a read, not an innerHTML assignment).
-    const holder = document.createElement('div');
-    holder.appendChild(sanitizedFragment().cloneNode(true));
-    return holder.innerHTML;
+    const frag = sanitizedFragment();
+    // Cached beside the fragment: invalidated with it whenever the render changes.
+    if (renderCache.html == null) {
+      // Serialising already-sanitized DOM (a read, not an innerHTML assignment).
+      const holder = document.createElement('div');
+      holder.appendChild(frag.cloneNode(true));
+      renderCache.html = holder.innerHTML;
+    }
+    return renderCache.html;
   }
 
   function setReadOnly(v) {

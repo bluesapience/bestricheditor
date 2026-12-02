@@ -3,7 +3,7 @@
  * localise via `options.messages` (partial override).
  */
 const IS_MAC = typeof navigator !== 'undefined'
-  && /Mac|iPhone|iPad|iPod/.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || '');
+  && /Mac|iPhone|iPad|iPod/i.test((navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || navigator.userAgent || '');
 
 /** Modifier prefix for shortcut labels: "⌘" on Apple platforms, "Ctrl+" elsewhere. */
 export const MOD_LABEL = IS_MAC ? '⌘' : 'Ctrl+';
@@ -16,6 +16,7 @@ export const DEFAULT_MESSAGES = {
   listItem: 'List item',
   quote: 'Quote…',
   code: '// Code…',
+  codeTabHint: 'Tab indents. Press Escape, then Tab, to move on.',
   caption: 'Caption…',
   tableHeader: 'Header',
   tableCell: 'Cell',

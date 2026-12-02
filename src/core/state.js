@@ -56,13 +56,19 @@ export function createState(initialDoc) {
 
   let lastSnap = null; // { blocks, redo } of the most recent push, for discardSnapshotIfUnchanged
 
-  function saveUndoSnapshot() {
+  /**
+   * @param {boolean} [discardable] the caller may take this snapshot back with
+   *   discardSnapshotIfUnchanged (formatting checkpoints). Only then is the old
+   *   redo stack kept alive, so ordinary snapshots don't retain it.
+   */
+  function saveUndoSnapshot(discardable) {
     // Nothing changed since the last snapshot (no-op key presses): don't push a
     // duplicate or wipe the redo stack.
-    if (undoStack.length && undoStack[undoStack.length - 1] === doc.blocks) { lastSnap = null; return; }
+    lastSnap = null;
+    if (undoStack.length && undoStack[undoStack.length - 1] === doc.blocks) return;
     undoStack.push(doc.blocks);
     if (undoStack.length > MAX_HISTORY) undoStack.shift();
-    lastSnap = { blocks: doc.blocks, redo: redoStack };
+    if (discardable) lastSnap = { blocks: doc.blocks, redo: redoStack };
     redoStack = [];
   }
 

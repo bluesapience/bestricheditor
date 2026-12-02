@@ -11,7 +11,7 @@
  * $$math$$ and backslash escapes (\*, \_, \$ ...).
  */
 import { getKaTeX } from './katex-lazy.js';
-import { sanitizeURL, sanitizeHTML, encodeLatexAttr } from './sanitize.js';
+import { sanitizeURL, sanitizeHTML, latexAttrs } from './sanitize.js';
 import { generateId } from './id.js';
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -122,10 +122,16 @@ function findCloseParen(text, from) {
 
 const isAlnum = (c) => c !== undefined && /[A-Za-z0-9]/.test(c);
 
-/** Closing delimiter for italic, skipping double-delimiter sequences and escapes. */
-function findItalicEnd(text, start, delim) {
+/**
+ * Closing delimiter for italic, skipping double-delimiter sequences and escapes.
+ * `dead` collects the positions of failed scans: reaching one fails again, so
+ * many unclosed delimiters stay linear.
+ */
+function findItalicEnd(text, start, delim, dead) {
   let i = start;
-  while (i < text.length) {
+  const seen = [];
+  while (i < text.length && !dead.has(i)) {
+    seen.push(i);
     if (text[i] === '\\') { i += 2; continue; }
     if (text[i] === delim) {
       if (text[i + 1] === delim) { i += 2; continue; }
@@ -134,23 +140,43 @@ function findItalicEnd(text, start, delim) {
     }
     i++;
   }
+  for (const k of seen) dead.add(k);
   return -1;
 }
+
+const newScan = () => ({ close: null, parens: [null, null], pos: 0, quotes: 0 });
+const reusable = (c, from) => !!c && from >= c.from && (c.at === -1 || from <= c.at);
 
 /**
  * Parse `[label](url "title")` / `![label](url "title")` starting at `i`
  * (pointing at `[` or `!`). Returns null when it isn't a well-formed token.
+ * `scan` remembers earlier look-aheads in the same text, so a run of unclosed
+ * brackets stays linear: a later start between an earlier start and its result
+ * (or after a failed one) has the same result. For `)` that holds per quote
+ * parity, hence one entry for each.
  */
-function parseBracketed(text, i) {
+function parseBracketed(text, i, scan = newScan()) {
   const isImage = text[i] === '!';
   const open = isImage ? i + 2 : i + 1;
-  const close = findChar(text, open, ']');
+  if (!reusable(scan.close, open)) scan.close = { from: open, at: findChar(text, open, ']') };
+  const close = scan.close.at;
   if (close === -1 || text[close + 1] !== '(') return null;
-  const end = findCloseParen(text, close + 2);
+  const from = close + 2;
+  for (; scan.pos < from; scan.pos++) {
+    if (text[scan.pos] === '\\') scan.pos++;
+    else if (text[scan.pos] === '"') scan.quotes ^= 1;
+  }
+  const parens = scan.parens;
+  if (!reusable(parens[scan.quotes], from)) parens[scan.quotes] = { from, at: findCloseParen(text, from) };
+  const end = parens[scan.quotes].at;
   if (end === -1) return null;
   const inside = text.slice(close + 2, end);
-  const m = inside.match(/^\s*(\S*?)(?:\s+"((?:[^"\\]|\\.)*)")?\s*$/);
-  const url = unescapeMarkdown(m ? m[1] : inside.trim());
+  // Trimmed first, so long runs of spaces can't backtrack. A bare "quoted title"
+  // after leading space has an empty url.
+  const t = inside.trim();
+  const m = /^(\S*)(?:\s+"((?:[^"\\]|\\.)*)")?$/.exec(t)
+    || (/^\s/.test(inside) ? /^()"((?:[^"\\]|\\.)*)"$/.exec(t) : null);
+  const url = unescapeMarkdown(m ? m[1] : t);
   const title = m && m[2] != null ? unescapeMarkdown(m[2]) : '';
   return { label: text.slice(open, close), url, title, end: end + 1, isImage };
 }
@@ -164,14 +190,19 @@ function parseBracketed(text, i) {
  *   <span data-bre-type="formula" data-bre-latex="…"> so they round-trip.
  * Everything else is HTML-escaped.
  */
-function processInline(text, ctx = {}) {
+function processInline(text, ctx = {}, depth = 0) {
+  if (depth > 100) return escapeHTML(text); // crafted nesting: keep it as text, don't overflow the stack
   const blocksMode = !!ctx.blocks;
   let out = '';
   let i = 0;
   const len = text.length;
+  const scan = newScan();
+  const deadStar = new Set();
+  const deadUnder = new Set();
+  let noCloseU = false;
 
   const mathSpan = (tex) =>
-    `<span data-bre-type="formula" data-bre-latex="${escapeHTML(encodeLatexAttr(tex))}">$${escapeHTML(tex)}$</span>`;
+    `<span data-bre-type="formula" ${latexAttrs(tex)}>$${escapeHTML(tex)}$</span>`;
 
   while (i < len) {
     const ch = text[i];
@@ -195,12 +226,12 @@ function processInline(text, ctx = {}) {
           if (katex) {
             try {
               const rendered = katex.renderToString(tex, { displayMode: true, throwOnError: true, output: 'html' });
-              out += `<span class="bre-katex-block" data-bre-type="formula" data-bre-latex="${escapeHTML(encodeLatexAttr(tex))}">${rendered}</span>`;
+              out += `<span class="bre-katex-block" data-bre-type="formula" ${latexAttrs(tex)}>${rendered}</span>`;
             } catch {
-              out += `<code data-bre-type="formula" data-bre-latex="${escapeHTML(encodeLatexAttr(tex))}">${escapeHTML(tex)}</code>`;
+              out += `<code data-bre-type="formula" ${latexAttrs(tex)}>${escapeHTML(tex)}</code>`;
             }
           } else {
-            out += `<code data-bre-type="formula" data-bre-latex="${escapeHTML(encodeLatexAttr(tex))}">${escapeHTML(tex)}</code>`;
+            out += `<code data-bre-type="formula" ${latexAttrs(tex)}>${escapeHTML(tex)}</code>`;
           }
         }
         i = end + 2;
@@ -221,7 +252,7 @@ function processInline(text, ctx = {}) {
             continue;
           }
           const katex = getKaTeX();
-          const attrs = `data-bre-type="formula" data-bre-latex="${escapeHTML(encodeLatexAttr(tex))}" data-bre-display="false"`;
+          const attrs = `data-bre-type="formula" ${latexAttrs(tex)} data-bre-display="false"`;
           if (katex) {
             try {
               out += `<span ${attrs}>${katex.renderToString(tex, { displayMode: false, throwOnError: true, output: 'html' })}</span>`;
@@ -251,7 +282,7 @@ function processInline(text, ctx = {}) {
     if (ch === '*' && text[i + 1] === '*') {
       const end = findSeq(text, i + 2, '**');
       if (end !== -1) {
-        out += `<strong>${processInline(text.slice(i + 2, end), ctx)}</strong>`;
+        out += `<strong>${processInline(text.slice(i + 2, end), ctx, depth + 1)}</strong>`;
         i = end + 2;
         continue;
       }
@@ -261,7 +292,7 @@ function processInline(text, ctx = {}) {
     if (ch === '~' && text[i + 1] === '~') {
       const end = findSeq(text, i + 2, '~~');
       if (end !== -1) {
-        out += `<del>${processInline(text.slice(i + 2, end), ctx)}</del>`;
+        out += `<del>${processInline(text.slice(i + 2, end), ctx, depth + 1)}</del>`;
         i = end + 2;
         continue;
       }
@@ -269,9 +300,9 @@ function processInline(text, ctx = {}) {
 
     // ── Italic: *...* (careful not to match **)
     if (ch === '*' && text[i + 1] !== '*') {
-      const end = findItalicEnd(text, i + 1, '*');
+      const end = findItalicEnd(text, i + 1, '*', deadStar);
       if (end !== -1) {
-        out += `<em>${processInline(text.slice(i + 1, end), ctx)}</em>`;
+        out += `<em>${processInline(text.slice(i + 1, end), ctx, depth + 1)}</em>`;
         i = end + 1;
         continue;
       }
@@ -279,9 +310,9 @@ function processInline(text, ctx = {}) {
 
     // ── Italic: _..._ (not intra-word)
     if (ch === '_' && !isAlnum(text[i - 1])) {
-      const end = findItalicEnd(text, i + 1, '_');
+      const end = findItalicEnd(text, i + 1, '_', deadUnder);
       if (end !== -1) {
-        out += `<em>${processInline(text.slice(i + 1, end), ctx)}</em>`;
+        out += `<em>${processInline(text.slice(i + 1, end), ctx, depth + 1)}</em>`;
         i = end + 1;
         continue;
       }
@@ -289,13 +320,14 @@ function processInline(text, ctx = {}) {
 
     // ── Underline / line break (the only raw HTML understood)
     if (ch === '<') {
-      if (text.startsWith('<u>', i)) {
+      if (!noCloseU && text.startsWith('<u>', i)) {
         const end = text.indexOf('</u>', i + 3);
         if (end !== -1) {
-          out += `<u>${processInline(text.slice(i + 3, end), ctx)}</u>`;
+          out += `<u>${processInline(text.slice(i + 3, end), ctx, depth + 1)}</u>`;
           i = end + 4;
           continue;
         }
+        noCloseU = true;
       }
       const br = /^<br\s*\/?>/i.exec(text.slice(i, i + 8));
       if (br) {
@@ -307,7 +339,7 @@ function processInline(text, ctx = {}) {
 
     // ── Image / Audio / Video: ![alt](url "title")
     if (ch === '!' && text[i + 1] === '[') {
-      const tok = parseBracketed(text, i);
+      const tok = parseBracketed(text, i, scan);
       if (tok) {
         const alt = unescapeMarkdown(tok.label);
         const safeUrl = sanitizeURL(tok.url);
@@ -327,10 +359,10 @@ function processInline(text, ctx = {}) {
 
     // ── Link: [text](url)
     if (ch === '[') {
-      const tok = parseBracketed(text, i);
+      const tok = parseBracketed(text, i, scan);
       if (tok) {
         const safeUrl = sanitizeURL(tok.url);
-        const inner = processInline(tok.label, ctx);
+        const inner = processInline(tok.label, ctx, depth + 1);
         out += safeUrl
           ? `<a href="${escapeHTML(safeUrl)}" rel="noopener noreferrer">${inner}</a>`
           : inner;
@@ -352,6 +384,10 @@ function processInline(text, ctx = {}) {
 const RE_HR = /^[-*_]{3,}$/;
 const RE_UL = /^[-*]\s/;
 const RE_OL = /^\d+\.\s/;
+// A pipe-table separator row: | --- | :--: | or |---+---|, empty cells allowed
+// (a row like "| a-b | 3" is data). Single-character steps, so it stays linear.
+const RE_TABLE_SEP = /^\|(?:[\s:|-]|-\+(?=-))*$/;
+const isTableSep = (line) => RE_TABLE_SEP.test(line) && line.includes('-');
 
 /**
  * Split a markdown string into block tokens.
@@ -450,8 +486,7 @@ function tokenizeMarkdown(text) {
     }
 
     // ── Pipe table: header row / separator row / body rows
-    if (line.startsWith('|') && i + 1 < lines.length &&
-        lines[i + 1].startsWith('|') && /-/.test(lines[i + 1])) {
+    if (line.startsWith('|') && i + 1 < lines.length && isTableSep(lines[i + 1])) {
       const tableLines = [];
       while (i < lines.length && lines[i].startsWith('|')) {
         tableLines.push(lines[i]);
@@ -471,8 +506,13 @@ function tokenizeMarkdown(text) {
       continue;
     }
 
-    // ── Paragraph: consecutive non-special lines
-    const paraLines = [];
+    // ── Paragraph: consecutive non-special lines. The current line matched no
+    // block rule above, so it always starts the paragraph — otherwise a line
+    // like "| total" (pipe, but not a table) would never be consumed and the
+    // loop would spin forever.
+    const paraLines = [lines[i]];
+    i++;
+    const tableStart = (k) => lines[k].startsWith('|') && k + 1 < lines.length && isTableSep(lines[k + 1]);
     while (
       i < lines.length &&
       lines[i].trim() !== '' &&
@@ -482,7 +522,7 @@ function tokenizeMarkdown(text) {
       !(lines[i].startsWith('> ') || lines[i] === '>') &&
       !RE_UL.test(lines[i]) &&
       !RE_OL.test(lines[i]) &&
-      !lines[i].startsWith('|')
+      !tableStart(i)
     ) {
       paraLines.push(lines[i]);
       i++;
@@ -542,14 +582,52 @@ function parseMarkdownInner(text) {
         break;
       }
       default: {
-        const html = processInline(tok.text);
-        // A standalone media line renders as one <figure>; <p><figure> is invalid
-        // and the parser would split it into empty <p></p> pairs.
-        out.push(/^<figure[\s>]/.test(html) && html.indexOf('<figure', 1) === -1 && html.endsWith('</figure>') ? html : `<p>${html}</p>`);
+        let html = processInline(tok.text.trim());
+        // A paragraph that is exactly one inline formula is a formula block in
+        // the Markdown model (markdownToBlocks): emit it as a block-level formula
+        // element so HTML import keeps the type. Same look; the KaTeX stays inline.
+        if (/^\$(?!\$)[^$\n]+\$$/.test(tok.text.trim()) && /^<(span|code) data-bre-type="formula"/.test(html)) {
+          out.push('<div' + html.slice(5, -7) + '</div>');
+          break;
+        }
+        // <p><figure> is invalid (the parser would split it into empty <p></p>
+        // pairs): figures go out on their own, surrounding text in its own <p>.
+        if (html.indexOf('<figure') === -1) { out.push(`<p>${html}</p>`); break; }
+        splitFigures(html, out);
       }
     }
   }
   return out.join('\n');
+}
+
+/**
+ * Emit a paragraph's html with its <figure>s lifted out to top level: text
+ * around them goes into <p>s, and inline wrappers open across a figure
+ * (**![a](u)** …) are closed before it and reopened after, so no <figure> ends
+ * up inside <p>/<strong> and no empty <p> is left behind.
+ */
+function splitFigures(html, out) {
+  const re = /<figure[\s>][\s\S]*?<\/figure>|<(\/?)([a-z][a-z0-9]*)\b[^>]*?(\/?)>/gi;
+  const open = []; // [{ name, tag }]
+  let buf = '';
+  let last = 0;
+  let m;
+  const flush = () => {
+    const closing = open.slice().reverse().map((o) => `</${o.name}>`).join('');
+    const p = (buf + closing).trim();
+    if (p.replace(/<[^>]*>/g, '').trim()) out.push(`<p>${p}</p>`);
+    buf = open.map((o) => o.tag).join('');
+  };
+  while ((m = re.exec(html))) {
+    buf += html.slice(last, m.index);
+    last = re.lastIndex;
+    if (m[0][1] === 'f' && m[0].startsWith('<figure')) { flush(); out.push(m[0]); continue; }
+    buf += m[0];
+    if (m[1]) { if (open.length && open[open.length - 1].name === m[2].toLowerCase()) open.pop(); }
+    else if (!m[3] && !/^(br|img|hr|wbr|input)$/i.test(m[2])) open.push({ name: m[2].toLowerCase(), tag: m[0] });
+  }
+  buf += html.slice(last);
+  flush();
 }
 
 // ── Markdown -> BRE blocks ────────────────────────────────────────────────────

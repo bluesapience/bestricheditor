@@ -4,7 +4,7 @@
 import { katexReady, getKaTeX, ensureKaTeXStyles } from '../utils/katex-lazy.js';
 import { elt, escapeHTML } from '../utils/dom.js';
 import { blockRegistry } from '../core/blockRegistry.js';
-import { sanitizeToFragment, encodeLatexAttr } from '../utils/sanitize.js';
+import { sanitizeToFragment, latexAttrs } from '../utils/sanitize.js';
 import { DEFAULT_MESSAGES } from '../core/messages.js';
 
 
@@ -59,7 +59,7 @@ blockRegistry.register('formula', {
     if (!latex) return '';
     // The LaTeX source rides along as data-bre-latex so setHTML(getHTML()) can
     // rebuild the formula block instead of keeping rendered KaTeX spans.
-    const open = `<div data-bre-type="formula" data-bre-latex="${escapeHTML(encodeLatexAttr(latex))}"${displayMode === false ? ' data-bre-display="false"' : ''}>`;
+    const open = `<div data-bre-type="formula" ${latexAttrs(latex)}${displayMode === false ? ' data-bre-display="false"' : ''}>`;
     const fallback = `${open}<code class="bre-formula-error">${escapeHTML(latex)}</code></div>`;
     const katex = getKaTeX();
     if (!katex) return fallback;

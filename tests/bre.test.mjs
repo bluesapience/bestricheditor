@@ -1406,5 +1406,179 @@ test('BRE Markdown shortcuts: no conversion while composing, from editor paste, 
   setCaret(f.firstChild, 2);
   fire(f, 'input');
   assert.equal(ed.getJSON().blocks[0].type, 'paragraph');
+  // The editor's own insertText while pasting.
+  ed.setJSON(doc([para('p', '')]));
+  const pf = host.querySelector('[data-bre-field]');
+  pf.focus();
+  setCaret(pf, 0);
+  const paste = new window.Event('paste', { bubbles: true, cancelable: true });
+  paste.clipboardData = { getData: (t) => (t === 'text/plain' ? '# ' : ''), types: ['text/plain'], files: [], items: [] };
+  pf.dispatchEvent(paste);
+  assert.equal(ed.getJSON().blocks[0].type, 'paragraph', 'pasted "# "');
+  assert.match(host.querySelector('[data-bre-field]').textContent, /^#/, 'the text was pasted');
+  ed.destroy();
+});
+
+// ── Review round 3: hang, BREW code/shortcuts, links, legacy formulas ─────────
+
+test('BRE link dialog accepts host:port links and saves the normalized URL', async () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BRE' });
+  ed.setJSON(doc([para('p', 'local')]));
+  const f = host.querySelector('[data-bre-field]');
+  f.focus();
+  const r = document.createRange(); r.selectNodeContents(f);
+  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+  let created = null;
+  const real = document.execCommand;
+  document.execCommand = (cmd, ui, v) => { if (cmd === 'createLink') { created = v; return true; } return real.call(document, cmd, ui, v); };
+  try {
+    fire(f, 'keydown', { key: 'k', ctrlKey: true });
+    await tick(5);
+    const d = dlg();
+    assert.ok(d, 'link dialog open');
+    setVal(d, 'localhost:3000/x');
+    d.querySelector('.bre-brew-link-save').click();
+    await tick(5);
+    assert.equal(dlg(), null, 'dialog accepted the value and closed');
+    assert.equal(created, 'http://localhost:3000/x');
+  } finally {
+    document.execCommand = real;
+    ed.destroy();
+  }
+});
+
+test('BRE: Escape, then Shift, then Shift+Tab leaves a code block without outdenting', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BRE' });
+  ed.setJSON(doc([{ id: 'c', type: 'code', data: { code: '  a', language: '' } }]));
+  const field = host.querySelector('[data-bre-field="code"]');
+  field.focus();
+  setCaret(field.firstChild, 3);
+  fire(field, 'keydown', { key: 'Escape' });
+  fire(field, 'keydown', { key: 'Shift', shiftKey: true });
+  const t = fire(field, 'keydown', { key: 'Tab', shiftKey: true });
+  assert.equal(t.defaultPrevented, false, 'Shift+Tab moves focus');
+  assert.equal(ed.getJSON().blocks[0].data.code, '  a', 'line not outdented');
+  assert.equal(field.getAttribute('aria-description'), 'Tab indents. Press Escape, then Tab, to move on.');
+  ed.destroy();
+});
+
+test('BRE: indenting several code lines never inserts a newline (browsers turn it into <br>)', async () => {
+  const { execLog } = await import('./env.mjs');
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BRE' });
+  ed.setJSON(doc([{ id: 'c', type: 'code', data: { code: 'one\ntwo\n\nthree', language: '' } }]));
+  const field = host.querySelector('[data-bre-field="code"]');
+  field.focus();
+  const r = document.createRange(); r.selectNodeContents(field);
+  const s = window.getSelection(); s.removeAllRanges(); s.addRange(r);
+  execLog.length = 0;
+  fire(field, 'keydown', { key: 'Tab' });
+  assert.equal(ed.getJSON().blocks[0].data.code, '  one\n  two\n\n  three', 'indented, blank line kept blank, no trailing newline');
+  assert.ok(execLog.every(([cmd, v]) => cmd !== 'insertText' || !String(v).includes('\n')), 'no \\n through insertText');
+  fire(field, 'keydown', { key: 'Tab', shiftKey: true });
+  assert.equal(ed.getJSON().blocks[0].data.code, 'one\ntwo\n\nthree');
+  fire(field, 'keydown', { key: 'z', ctrlKey: true });
+  assert.equal(ed.getJSON().blocks[0].data.code, '  one\n  two\n\n  three', 'one undo step per Tab');
+  ed.destroy();
+});
+
+test('BRE undo: typing right after a paste or after Enter in code is its own step', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BRE' });
+  ed.setJSON(doc([para('p', 'abc')]));
+  let f = host.querySelector('[data-bre-field]');
+  f.focus();
+  setCaret(f.firstChild, 3);
+  const cd = { getData: (t) => (t === 'text/plain' ? ' PASTED' : ''), files: [], items: [], types: ['text/plain'] };
+  fire(f, 'paste', { clipboardData: cd });
+  assert.equal(ed.getJSON().blocks[0].data.html, 'abc PASTED');
+  f = host.querySelector('[data-bre-field]');
+  setCaret(f.firstChild, f.textContent.length);
+  document.execCommand('insertText', false, 'XYZ');
+  assert.equal(ed.getJSON().blocks[0].data.html, 'abc PASTEDXYZ');
+  fire(f, 'keydown', { key: 'z', ctrlKey: true });
+  assert.equal(ed.getJSON().blocks[0].data.html, 'abc PASTED', 'undo removes only the typing after the paste');
+
+  ed.setJSON(doc([{ id: 'c', type: 'code', data: { code: 'a', language: '' } }]));
+  const c = host.querySelector('[data-bre-field="code"]');
+  c.focus();
+  setCaret(c.firstChild, 1);
+  fire(c, 'keydown', { key: 'Enter' });
+  document.execCommand('insertText', false, 'zz');
+  assert.equal(ed.getJSON().blocks[0].data.code, 'a\nzz');
+  fire(c, 'keydown', { key: 'z', ctrlKey: true });
+  assert.equal(ed.getJSON().blocks[0].data.code, 'a\n', 'undo removes only "zz"');
+  ed.destroy();
+});
+
+test('BRE: markdownShortcuts:false leaves typed prefixes alone', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BRE', markdownShortcuts: false });
+  ed.setJSON(doc([para('p', '')]));
+  const f = host.querySelector('[data-bre-field]');
+  f.focus();
+  f.textContent = '# ';
+  setCaret(f.firstChild, 2);
+  fire(f, 'input', { inputType: 'insertText', data: ' ' });
+  assert.equal(ed.getJSON().blocks[0].type, 'paragraph');
+  ed.destroy();
+});
+
+test('normalizeLinkURL: real domains with file-like TLDs, email queries, bad IPs, line separators', async () => {
+  const { normalizeLinkURL: n } = await import('../src/utils/sanitize.js');
+  assert.equal(n('docs.rs'), 'https://docs.rs');
+  assert.equal(n('obsidian.md'), 'https://obsidian.md');
+  assert.equal(n('README.md'), 'README.md');
+  assert.equal(n('my_script.py'), 'my_script.py');
+  assert.equal(n('a@b.com?subject=hi'), 'mailto:a@b.com?subject=hi');
+  assert.equal(n('999.1.1.1'), '999.1.1.1');
+  assert.doesNotThrow(() => n('exam ple.com'));
+  assert.doesNotThrow(() => n('a\nb.com'));
+});
+
+// ── Review round 4 ────────────────────────────────────────────────────────────
+
+test('BRE Markdown shortcut converts a paragraph that already has text after the caret', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BRE' });
+  ed.setJSON(doc([para('p', 'hello')]));
+  const f = host.querySelector('[data-bre-field]');
+  f.focus();
+  f.textContent = '# hello';
+  setCaret(f.firstChild, 2);
+  fire(f, 'input', { inputType: 'insertText', data: ' ' });
+  const b = ed.getJSON().blocks[0];
+  assert.equal(b.type, 'heading');
+  assert.equal(b.data.html, 'hello');
+  // A normal letter never reaches the caret/regex work.
+  ed.setJSON(doc([para('p', '')]));
+  const g = host.querySelector('[data-bre-field]');
+  g.textContent = '# x';
+  setCaret(g.firstChild, 3);
+  fire(g, 'input', { inputType: 'insertText', data: 'x' });
+  assert.equal(ed.getJSON().blocks[0].type, 'paragraph');
+  ed.destroy();
+});
+
+test('normalizeLinkURL: capitalised domains, mailto queries with spaces', async () => {
+  const { normalizeLinkURL: n } = await import('../src/utils/sanitize.js');
+  assert.equal(n('Obsidian.md'), 'https://Obsidian.md');
+  assert.equal(n('Docs.rs'), 'https://Docs.rs');
+  assert.equal(n('README.md'), 'README.md');
+  assert.equal(n('a@b.com?subject=Hello world'), 'mailto:a@b.com?subject=Hello world');
+});
+
+test('BRE Markdown shortcut: input delivering several characters at once still converts', () => {
+  const host = mount();
+  const ed = createEditor(host, { mode: 'BRE' });
+  ed.setJSON(doc([para('p', '')]));
+  const f = host.querySelector('[data-bre-field]');
+  f.focus();
+  f.textContent = '# ';
+  setCaret(f.firstChild, 2);
+  fire(f, 'input', { inputType: 'insertText', data: '# ' });
+  assert.equal(ed.getJSON().blocks[0].type, 'heading');
   ed.destroy();
 });

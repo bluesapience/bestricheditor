@@ -160,82 +160,161 @@ export function caretAtEdge(el, edge) {
   return probe.toString().length === 0;
 }
 
-/** Character offsets of the selection's start and end within `el`. */
-function selectionOffsets(el) {
+/** Keys that are only modifiers (pressed alone before a shortcut such as Shift+Tab). */
+export const MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'CapsLock']);
+
+// ── Code fields: text with <br> line breaks ─────────────────────────────────
+// Chrome stores a newline typed into a <pre> as <br>, and keeps one extra <br>
+// at the very end as a placeholder after a trailing newline. Code positions
+// below count every <br> as one "\n" except that final placeholder, and the
+// live DOM is never rewritten just to normalise it (that would break the
+// browser's undo history).
+
+/** Ordered text/<br> pieces of a code element, minus the trailing placeholder <br>. */
+function codeSegments(el) {
+  const segs = [];
+  const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+  let n;
+  while ((n = w.nextNode())) {
+    if (n.nodeType === 3) segs.push({ n, len: n.nodeValue.length });
+    else if (n.nodeName === 'BR') segs.push({ n, len: 1, br: true });
+  }
+  const tail = segs.length && segs[segs.length - 1].br ? segs.pop() : null;
+  return { segs, tail };
+}
+
+/** The code text of `el`, reading <br> as "\n" (the same rule BREW's model uses). */
+export function codeTextOf(el) {
+  let t = '';
+  for (const s of codeSegments(el).segs) t += s.br ? '\n' : s.n.nodeValue;
+  return t;
+}
+
+function before(node) {
+  return [node.parentNode, Array.prototype.indexOf.call(node.parentNode.childNodes, node)];
+}
+
+/** DOM point for code offset `target`. */
+function pointAt(el, target, cs) {
+  let pos = 0;
+  for (const s of cs.segs) {
+    if (s.br) { if (target <= pos) return before(s.n); pos += 1; continue; }
+    if (target <= pos + s.len) return [s.n, target - pos];
+    pos += s.len;
+  }
+  return cs.tail ? before(cs.tail.n) : [el, el.childNodes.length];
+}
+
+/** Code offset of a DOM point inside `el` (a walk that stops at the point; no cloning). */
+function offsetOf(el, container, offset, total) {
+  const cs = codeSegments(el);
+  const at = document.createRange();
+  at.setStart(container, offset);
+  let pos = 0;
+  for (const s of cs.segs) {
+    if (s.n === container) return Math.min(pos + offset, total);
+    if (at.comparePoint(s.n, 0) >= 0) break; // this piece starts at/after the point
+    pos += s.len;
+  }
+  return Math.min(pos, total);
+}
+
+/** Code offsets of the selection's start and end within `el`, or null if it leaves `el`. */
+function selectionOffsets(el, total) {
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0) return null;
   const range = sel.getRangeAt(0);
   if (!el.contains(range.startContainer) || !el.contains(range.endContainer)) return null;
-  const pre = document.createRange();
-  pre.selectNodeContents(el);
-  pre.setEnd(range.startContainer, range.startOffset);
-  const start = pre.toString().length;
-  return { start, end: start + range.toString().length, collapsed: range.collapsed };
+  const start = offsetOf(el, range.startContainer, range.startOffset, total);
+  const end = range.collapsed ? start : offsetOf(el, range.endContainer, range.endOffset, total);
+  return { start, end, collapsed: range.collapsed };
 }
 
-/** Select the character range [start, end) of `el`'s text. */
+/** Select the code range [start, end) of `el`. */
 function selectOffsets(el, start, end) {
-  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null);
+  const cs = codeSegments(el);
   const range = document.createRange();
-  let pos = 0, node, startSet = false;
-  while ((node = walker.nextNode())) {
-    const len = node.nodeValue.length;
-    if (!startSet && start <= pos + len) { range.setStart(node, start - pos); startSet = true; }
-    if (startSet && end <= pos + len) { range.setEnd(node, end - pos); break; }
-    pos += len;
-  }
-  if (!startSet) { range.selectNodeContents(el); range.collapse(false); }
+  range.setStart(...pointAt(el, start, cs));
+  range.setEnd(...pointAt(el, end, cs));
   const sel = window.getSelection();
   sel.removeAllRanges();
   sel.addRange(range);
 }
 
 const INDENT = '  ';
+const NATIVE_MAX_LINES = 64;
+
+/**
+ * Replace the code range [a, b) of `el` with `str` through execCommand, so the
+ * browser's undo keeps working; falls back to a direct text edit. `str` never
+ * contains a newline.
+ */
+function editOffsets(el, a, b, str) {
+  selectOffsets(el, a, b);
+  const ok = str ? document.execCommand('insertText', false, str) : document.execCommand('delete');
+  if (!ok) {
+    const t = codeTextOf(el);
+    el.textContent = t.slice(0, a) + str + t.slice(b);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+}
 
 /**
  * Tab / Shift+Tab inside a code field: indent or outdent the current line (or
- * every selected line). Goes through execCommand so native undo keeps working;
- * falls back to a direct text edit where execCommand is unavailable.
- * Returns true when it handled the key.
+ * every selected line). No newline is ever inserted, so lines can't merge or
+ * gain a trailing break. A single line always edits through execCommand. A
+ * multi-line edit goes through execCommand one line start at a time when it has
+ * at most 64 lines and lines × block length ≤ `nativeBudget` (keeps the
+ * browser's undo history, which BREW relies on); otherwise it is one direct
+ * rewrite with one input event (fast at any size; BRE has its own undo).
+ * Returns true when handled.
  */
-export function indentCode(el, outdent) {
-  const off = selectionOffsets(el);
+export function indentCode(el, outdent, nativeBudget = 0) {
+  const text = codeTextOf(el);
+  const off = selectionOffsets(el, text.length);
   if (!off) return false;
-  const text = el.textContent;
   if (!outdent && off.collapsed) {
-    if (!document.execCommand('insertText', false, INDENT)) {
-      el.textContent = text.slice(0, off.start) + INDENT + text.slice(off.end);
-      setCursorOffset(el, off.start + INDENT.length);
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-    }
+    editOffsets(el, off.start, off.start, INDENT);
+    selectOffsets(el, off.start + INDENT.length, off.start + INDENT.length);
     return true;
   }
-  const from = text.lastIndexOf('\n', off.start - 1) + 1;
+  const from = off.start === 0 ? 0 : text.lastIndexOf('\n', off.start - 1) + 1;
   let to = text.indexOf('\n', Math.max(off.end - (off.collapsed ? 0 : 1), off.start));
   if (to === -1) to = text.length;
-  const lines = text.slice(from, to).split('\n');
-  let firstDelta = 0, total = 0;
-  const changed = lines.map((line, i) => {
-    let d;
-    if (outdent) {
-      const n = /^ {0,2}/.exec(line)[0].length || (line[0] === '\t' ? 1 : 0);
-      d = -n; line = line.slice(n);
-    } else if (line === '' && lines.length > 1) {
-      d = 0; // keep blank lines blank
-    } else {
-      d = INDENT.length; line = INDENT + line;
-    }
-    if (i === 0) firstDelta = d;
-    total += d;
-    return line;
-  }).join('\n');
-  if (total === 0) return true;
-  selectOffsets(el, from, to);
-  if (!document.execCommand('insertText', false, changed)) {
-    el.textContent = text.slice(0, from) + changed + text.slice(to);
-    el.dispatchEvent(new Event('input', { bubbles: true }));
+  const starts = [];
+  for (let p = from; ;) {
+    starts.push(p);
+    const nl = text.indexOf('\n', p);
+    if (nl === -1 || nl >= to) break;
+    p = nl + 1;
   }
-  const start = Math.max(from, off.start + firstDelta);
+  // Per line: the change in leading width.
+  const deltas = starts.map((ls, k) => {
+    const line = text.slice(ls, k + 1 < starts.length ? starts[k + 1] - 1 : to);
+    if (outdent) return -(/^ {0,2}/.exec(line)[0].length || (line[0] === '\t' ? 1 : 0));
+    return line === '' && starts.length > 1 ? 0 : INDENT.length; // blank lines stay blank
+  });
+  const total = deltas.reduce((a, d) => a + d, 0);
+  if (total === 0) { selectOffsets(el, off.start, off.end); return true; }
+  // Native per-line edits only for small edits: each costs the browser about
+  // O(block length), and even short lines cost ~0.3–0.5 ms apiece in Chrome.
+  if (starts.length > 1 && (starts.length > NATIVE_MAX_LINES || starts.length * text.length > nativeBudget)) {
+    let next = text.slice(0, from);
+    for (let k = 0; k < starts.length; k++) {
+      const seg = text.slice(starts[k], k + 1 < starts.length ? starts[k + 1] : to);
+      next += deltas[k] > 0 ? INDENT + seg : seg.slice(-deltas[k]);
+    }
+    el.textContent = next + text.slice(to);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  } else {
+    // Last line first, so earlier offsets stay valid.
+    for (let k = starts.length - 1; k >= 0; k--) {
+      const ls = starts[k];
+      if (deltas[k] > 0) editOffsets(el, ls, ls, INDENT);
+      else if (deltas[k] < 0) editOffsets(el, ls, ls - deltas[k], '');
+    }
+  }
+  const start = Math.max(from, off.start + deltas[0]);
   selectOffsets(el, start, off.collapsed ? start : Math.max(start, off.end + total));
   return true;
 }

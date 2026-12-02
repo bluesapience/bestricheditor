@@ -21,6 +21,7 @@
 import { createBlockEl, registerSubBlocks as registerSubs } from './blockEl.js';
 
 const OVERSCAN = 30;
+const SLACK = 4; // re-pick the window only after it drifted this many blocks
 const DEFAULT_BLOCK_HEIGHT = 56; // px estimate for unrendered blocks
 
 export function createVirtualRenderer(container, state, ctx) {
@@ -50,8 +51,10 @@ export function createVirtualRenderer(container, state, ctx) {
   /** @type {Float64Array|null} */
   let prefixSums = null;
 
+  let prefixGen = 0; // bumped on every invalidation; lets onScroll see that heights moved
   function invalidatePrefix() {
     prefixSums = null;
+    prefixGen++;
   }
 
   function buildPrefixSums() {
@@ -166,6 +169,7 @@ export function createVirtualRenderer(container, state, ctx) {
       if (prefixSums[mid + 1] < viewTop) lo = mid + 1;
       else hi = mid;
     }
+    const first = lo;
     const newStart = Math.max(0, lo - OVERSCAN);
 
     // Binary search: first block whose bottom edge reaches viewBottom
@@ -177,13 +181,13 @@ export function createVirtualRenderer(container, state, ctx) {
     }
     const newEnd = Math.min(n - 1, lo + OVERSCAN);
 
-    return { newStart, newEnd };
+    return { newStart, newEnd, first, last: lo };
   }
 
   // ── Reconcile ────────────────────────────────────────────────────────────
 
   function reconcile(newStart, newEnd) {
-    if (newStart === visibleStart && newEnd === visibleEnd) return;
+    if (newStart === visibleStart && newEnd === visibleEnd) return false;
 
     // Capture the first currently-visible element BEFORE any removals. On a
     // backward jump past the whole window it gets removed below, so the insert
@@ -192,18 +196,21 @@ export function createVirtualRenderer(container, state, ctx) {
       ? blockMap.get(blocks[visibleStart].id)
       : null;
 
-    // Measure + remove blocks scrolling out of view at top
-    for (let i = visibleStart; i < newStart && i <= visibleEnd; i++) {
-      measureBlock(blocks[i].id);
+    // Blocks leaving the window, top then bottom. Measure them all first, then
+    // remove: interleaving reads and DOM writes would force a layout per block.
+    const leaving = [];
+    for (let i = visibleStart; i < newStart && i <= visibleEnd; i++) leaving.push(i);
+    for (let i = Math.max(newEnd + 1, visibleStart); i <= visibleEnd; i++) leaving.push(i);
+    for (const i of leaving) measureBlock(blocks[i].id);
+    for (const i of leaving) {
       const el = blockMap.get(blocks[i].id);
-      if (el) { el.parentNode && el.parentNode.removeChild(el); blockMap.delete(blocks[i].id); }
-    }
-
-    // Measure + remove blocks scrolling out of view at bottom
-    for (let i = Math.max(newEnd + 1, visibleStart); i <= visibleEnd; i++) {
-      measureBlock(blocks[i].id);
-      const el = blockMap.get(blocks[i].id);
-      if (el) { el.parentNode && el.parentNode.removeChild(el); blockMap.delete(blocks[i].id); }
+      if (!el) continue;
+      el.parentNode && el.parentNode.removeChild(el);
+      blockMap.delete(blocks[i].id);
+      // Columns register their sub-blocks too: drop those, or detached nodes pile up.
+      if (blocks[i].type === 'columns') {
+        for (const sub of el.querySelectorAll('[data-bre-block-id]')) blockMap.delete(sub.getAttribute('data-bre-block-id'));
+      }
     }
 
     // Add new blocks entering from the top — batch in a fragment to preserve order
@@ -234,6 +241,7 @@ export function createVirtualRenderer(container, state, ctx) {
     visibleStart = newStart;
     visibleEnd = newEnd;
     updateSpacers();
+    return true;
   }
 
   // ── Scroll + Resize handlers ──────────────────────────────────────────────
@@ -244,8 +252,23 @@ export function createVirtualRenderer(container, state, ctx) {
     requestAnimationFrame(() => {
       rafPending = false;
       if (destroyed || !scrollParent || blocks.length === 0) return;
-      const { newStart, newEnd } = calcVisibleWindow();
-      reconcile(newStart, newEnd);
+      // Measuring blocks (leaving ones in reconcile, entering ones after it) can
+      // change the height estimates the window was picked from. Re-pick until the
+      // estimates are stable (at most 3 passes) so a long jump never leaves the
+      // viewport blank until the next scroll event.
+      for (let pass = 0; pass < 3; pass++) {
+        const gen = prefixGen;
+        const { newStart, newEnd, first, last } = calcVisibleWindow();
+        // Hysteresis: keep the current window while it still has SLACK blocks of
+        // overscan on both sides and isn't oversized. Measured heights leave out
+        // collapsed margins, so without this the window can flip by one block
+        // every frame after scrolling stops (scroll anchoring nudges scrollTop).
+        if (pass === 0 && visibleStart <= Math.max(0, first - SLACK) && visibleEnd >= Math.min(blocks.length - 1, last + SLACK)
+          && visibleStart >= newStart - SLACK && visibleEnd <= newEnd + SLACK) break;
+        if (!reconcile(newStart, newEnd)) break; // window unchanged: no DOM work, no reads
+        measureVisibleAndUpdateSpacers();
+        if (prefixGen === gen) break;
+      }
     });
   }
 
